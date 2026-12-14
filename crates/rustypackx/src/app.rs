@@ -5,17 +5,32 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
+use rustypackx_core::repacker::output_names;
 use rustypackx_core::{
-    ALL_SECTIONS, CompressOption, Config, GameData, GameDataFilter, GroupingOption, ScrubOption, gamedata,
-    is_all_sections,
+    ALL_SECTIONS, CompressOption, Config, GameData, GroupingOption, ScrubOption, gamedata, is_all_sections,
 };
 
 use crate::cracktro::Cracktro;
-use crate::jobs::{Job, JobKind};
+use crate::jobs::{Job, JobAction, JobKind};
+use crate::matrix::CodeRain;
+use crate::plan::{PlanAction, PlanCheck};
+use crate::taskbar::{Taskbar, TaskbarState};
 
 pub const ACCENT: Color32 = Color32::from_rgb(0x00, 0x73, 0x00);
 const SPLASH: &[u8] = include_bytes!("../assets/teamresurgent.jpg");
-const SPLASH_HOLD: f32 = 2.0;
+/// Long enough for TEAM MADMEN to finish decoding in the code rain half.
+const SPLASH_HOLD: f32 = 3.5;
+/// Seconds of rain before TEAM MADMEN starts decoding on the splash.
+const SPLASH_TITLE_DELAY: f32 = 0.4;
+
+/// Start-up splash: Team Resurgent on the left half, Team Madmen code rain on the right.
+struct Splash {
+    texture: egui::TextureHandle,
+    start: Instant,
+    last: Instant,
+    /// Rain sized to the right half; rebuilt if the window size changes.
+    rain: Option<(CodeRain, egui::Vec2)>,
+}
 const SPLASH_FADE: f32 = 1.5;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,6 +66,195 @@ impl SortColumn {
     }
 }
 
+/// Which column a `key:value` search term looks in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    TitleId,
+    TitleName,
+    Region,
+    Version,
+    Letter,
+    XbeTitle,
+    FolderName,
+    IsoName,
+    IsoChecksum,
+    Section,
+    Info,
+}
+
+impl Field {
+    const ALL: [Self; 11] = [
+        Self::TitleId,
+        Self::TitleName,
+        Self::Region,
+        Self::Version,
+        Self::Letter,
+        Self::XbeTitle,
+        Self::FolderName,
+        Self::IsoName,
+        Self::IsoChecksum,
+        Self::Section,
+        Self::Info,
+    ];
+
+    fn from_key(key: &str) -> Option<Self> {
+        Some(match key {
+            "id" | "titleid" | "tid" => Self::TitleId,
+            "title" | "name" => Self::TitleName,
+            "region" | "reg" => Self::Region,
+            "version" | "ver" => Self::Version,
+            "letter" => Self::Letter,
+            "xbe" => Self::XbeTitle,
+            "folder" => Self::FolderName,
+            "iso" => Self::IsoName,
+            "crc" | "checksum" => Self::IsoChecksum,
+            "list" | "section" => Self::Section,
+            "info" => Self::Info,
+            _ => return None,
+        })
+    }
+
+    fn get(self, g: &GameData) -> &str {
+        match self {
+            Self::TitleId => &g.title_id,
+            Self::TitleName => &g.title_name,
+            Self::Region => &g.region,
+            Self::Version => &g.version,
+            Self::Letter => &g.letter,
+            Self::XbeTitle => &g.xbe_title,
+            Self::FolderName => &g.folder_name,
+            Self::IsoName => &g.iso_name,
+            Self::IsoChecksum => &g.iso_checksum,
+            Self::Section => &g.section,
+            Self::Info => &g.info,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flag {
+    Ticked,
+    Unticked,
+    Invalid,
+    Selected,
+}
+
+/// A parsed search: every term must match. `key:value` limits a term to one column,
+/// `is:ticked` / `is:unticked` / `is:invalid` / `is:selected` filter by state.
+#[derive(Default)]
+struct Query {
+    terms: Vec<(Option<Field>, String)>,
+    flags: Vec<Flag>,
+}
+
+impl Query {
+    fn parse(text: &str) -> Self {
+        let mut query = Self::default();
+        for token in text.split_whitespace() {
+            let lower = token.to_lowercase();
+            if let Some((key, value)) = lower.split_once(':') {
+                if key == "is" {
+                    match value {
+                        "ticked" | "process" => query.flags.push(Flag::Ticked),
+                        "unticked" => query.flags.push(Flag::Unticked),
+                        "invalid" => query.flags.push(Flag::Invalid),
+                        "selected" => query.flags.push(Flag::Selected),
+                        _ => {}
+                    }
+                    continue;
+                }
+                if let Some(field) = Field::from_key(key) {
+                    if !value.is_empty() {
+                        query.terms.push((Some(field), value.to_string()));
+                    }
+                    continue;
+                }
+            }
+            query.terms.push((None, lower));
+        }
+        query
+    }
+
+    fn matches(&self, g: &GameData, selected: bool) -> bool {
+        let flags = self.flags.iter().all(|f| match f {
+            Flag::Ticked => g.is_process(),
+            Flag::Unticked => !g.is_process(),
+            Flag::Invalid => !g.is_valid(),
+            Flag::Selected => selected,
+        });
+        flags
+            && self.terms.iter().all(|(field, term)| match field {
+                Some(f) => f.get(g).to_lowercase().contains(term.as_str()),
+                None => Field::ALL.iter().any(|f| f.get(g).to_lowercase().contains(term.as_str())),
+            })
+    }
+
+    /// Lower-case words to highlight in the grid.
+    fn highlights(&self) -> Vec<String> {
+        self.terms.iter().map(|(_, t)| t.clone()).collect()
+    }
+}
+
+/// Lays out `text` with every occurrence of `terms` highlighted.
+fn highlight_job(
+    text: &str,
+    terms: &[String],
+    font: egui::FontId,
+    color: Color32,
+    mark: Color32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let plain = egui::TextFormat { font_id: font.clone(), color, ..Default::default() };
+    let lower = text.to_lowercase();
+    // Byte offsets only line up when lower-casing keeps the length.
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    if lower.len() == text.len() {
+        for term in terms.iter().filter(|t| !t.is_empty()) {
+            let mut from = 0;
+            while let Some(at) = lower[from..].find(term.as_str()) {
+                let start = from + at;
+                ranges.push((start, start + term.len()));
+                from = start + term.len();
+            }
+        }
+    }
+    ranges.sort();
+    let mut at = 0;
+    for (start, end) in ranges {
+        let start = start.max(at);
+        if start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            continue;
+        }
+        job.append(&text[at..start], 0.0, plain.clone());
+        job.append(&text[start..end], 0.0, egui::TextFormat { background: mark, ..plain.clone() });
+        at = end;
+    }
+    job.append(&text[at..], 0.0, plain);
+    job
+}
+
+/// Opens a folder in the system file manager.
+pub fn open_folder(path: &std::path::Path) {
+    let program = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(program).arg(path).spawn();
+}
+
+/// What a row's right-click menu asked for.
+enum RowAction {
+    Tick(bool),
+    InvertTick,
+    CopyTitleIds,
+    CopyRows,
+    OpenOutput,
+    SelectAll,
+}
+
 struct Message {
     title: String,
     text: String,
@@ -68,9 +272,11 @@ pub struct RustyApp {
     selected: HashSet<usize>,
     anchor: Option<usize>,
     job: Option<Job>,
+    plan: Option<PlanCheck>,
+    taskbar: Taskbar,
     message: Option<Message>,
     about: Option<Cracktro>,
-    splash: Option<(egui::TextureHandle, Instant)>,
+    splash: Option<Splash>,
 }
 
 impl RustyApp {
@@ -103,7 +309,13 @@ impl RustyApp {
             let rgba = img.to_rgba8();
             let size = [rgba.width() as usize, rgba.height() as usize];
             let image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
-            (ctx.load_texture("splash", image, egui::TextureOptions::LINEAR), Instant::now())
+            let now = Instant::now();
+            Splash {
+                texture: ctx.load_texture("splash", image, egui::TextureOptions::LINEAR),
+                start: now,
+                last: now,
+                rain: None,
+            }
         });
 
         Self {
@@ -118,6 +330,8 @@ impl RustyApp {
             selected: HashSet::new(),
             anchor: None,
             job: None,
+            plan: None,
+            taskbar: Taskbar::new(cc),
             message: None,
             about: None,
             splash,
@@ -128,27 +342,18 @@ impl RustyApp {
         (!is_all_sections(&self.config.section)).then(|| self.config.section.clone())
     }
 
-    fn is_filtered_out(&self, game: &GameData, search: &str) -> bool {
-        if !game.in_section(self.section_filter().as_deref()) {
-            return true;
-        }
-        if self.show_invalid && game.is_valid() {
-            return true;
-        }
-        if search.is_empty() {
-            return false;
-        }
-        match self.config.filter_type.field(game) {
-            Some(field) => !field.to_lowercase().contains(search),
-            None => false,
-        }
-    }
-
     /// Indices of the games shown in the grid, in display order.
     fn visible(&self) -> Vec<usize> {
-        let search = self.search.to_lowercase();
-        let mut rows: Vec<usize> =
-            (0..self.games.len()).filter(|&i| !self.is_filtered_out(&self.games[i], &search)).collect();
+        let query = Query::parse(&self.search);
+        let section = self.section_filter();
+        let mut rows: Vec<usize> = (0..self.games.len())
+            .filter(|&i| {
+                let game = &self.games[i];
+                game.in_section(section.as_deref())
+                    && !(self.show_invalid && game.is_valid())
+                    && query.matches(game, self.selected.contains(&i))
+            })
+            .collect();
         if let Some((column, ascending)) = self.sort {
             rows.sort_by_cached_key(|&i| column.key(&self.games[i]));
             if !ascending {
@@ -169,8 +374,64 @@ impl RustyApp {
         }
     }
 
-    fn start_job(&mut self, kind: JobKind, ctx: &egui::Context) {
-        self.job = Some(Job::start(kind, self.games.clone(), self.config.clone(), self.section_filter(), ctx.clone()));
+    fn start_job(&mut self, kind: JobKind, files: Option<Vec<std::path::PathBuf>>, ctx: &egui::Context) {
+        self.job =
+            Some(Job::start(kind, self.games.clone(), self.config.clone(), self.section_filter(), files, ctx.clone()));
+    }
+
+    /// Process starts with the pre-flight check.
+    fn start_process(&mut self, ctx: &egui::Context) {
+        self.plan = Some(PlanCheck::start(self.games.clone(), self.config.clone(), self.section_filter(), ctx.clone()));
+    }
+
+    fn apply_row_action(&mut self, action: RowAction, rows: &[usize], ctx: &egui::Context) {
+        let mut targets: Vec<usize> = rows.iter().copied().filter(|i| self.selected.contains(i)).collect();
+        if targets.is_empty() {
+            targets = self.anchor.into_iter().collect();
+        }
+        match action {
+            RowAction::Tick(on) => targets.iter().for_each(|&i| self.games[i].set_process(on)),
+            RowAction::InvertTick => targets.iter().for_each(|&i| {
+                let on = !self.games[i].is_process();
+                self.games[i].set_process(on);
+            }),
+            RowAction::CopyTitleIds => {
+                let ids: Vec<&str> = targets.iter().map(|&i| self.games[i].title_id.as_str()).collect();
+                ctx.copy_text(ids.join("\n"));
+            }
+            RowAction::CopyRows => {
+                let lines: Vec<String> = targets
+                    .iter()
+                    .map(|&i| {
+                        let g = &self.games[i];
+                        [
+                            &g.title_id,
+                            &g.version,
+                            &g.region,
+                            &g.title_name,
+                            &g.letter,
+                            &g.xbe_title,
+                            &g.folder_name,
+                            &g.iso_name,
+                            &g.iso_checksum,
+                        ]
+                        .map(|s| s.as_str())
+                        .join("\t")
+                    })
+                    .collect();
+                ctx.copy_text(lines.join("\n"));
+            }
+            RowAction::OpenOutput => {
+                if let Some(&i) = targets.first()
+                    && let Ok(names) = output_names(&self.games[i], &self.config)
+                {
+                    let folder =
+                        if names.folder.is_dir() { names.folder } else { self.config.output_path.clone().into() };
+                    open_folder(&folder);
+                }
+            }
+            RowAction::SelectAll => self.selected.extend(rows),
+        }
     }
 
     fn export_selected(&mut self) {
@@ -269,18 +530,43 @@ impl RustyApp {
                     }
                 },
             );
-            ui.label("Search");
-            egui::ComboBox::from_id_salt("filter").width(150.0).selected_text(self.config.filter_type.label()).show_ui(
-                ui,
-                |ui| {
-                    for filter in GameDataFilter::ALL {
-                        ui.selectable_value(&mut self.config.filter_type, filter, filter.label());
-                    }
-                },
+            ui.add_space(8.0);
+            let search = ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .desired_width(360.0)
+                    .hint_text("🔍 Search all columns   e.g.  halo region:usa is:ticked"),
             );
-            ui.label("for");
-            ui.add(egui::TextEdit::singleline(&mut self.search).desired_width(300.0));
+            let search = search.on_hover_text(
+                "Every word must match somewhere in the row.\n\
+                 Limit a word to one column with id:, title:, region:, version:, letter:, xbe:, folder:, iso:, crc:, list:, info:\n\
+                 Filter by state with is:ticked, is:unticked, is:invalid, is:selected\n\
+                 Ctrl+F jumps here, Esc clears it.",
+            );
+            if ui.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::F))) {
+                ui.memory_mut(|m| m.request_focus(search.id));
+            }
+            if search.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.search.clear();
+            }
+            if !self.search.is_empty() && ui.small_button("✖").on_hover_text("Clear search").clicked() {
+                self.search.clear();
+            }
             ui.checkbox(&mut self.show_invalid, "Show Invalid");
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let section = self.section_filter();
+                let in_list = self.games.iter().filter(|g| g.in_section(section.as_deref())).count();
+                let ticked = self.games.iter().filter(|g| g.in_section(section.as_deref()) && g.is_process()).count();
+                let shown = self.visible().len();
+                let text = format!(
+                    "{} of {} shown  ·  {} selected  ·  {} ticked",
+                    group_digits(shown),
+                    group_digits(in_list),
+                    group_digits(self.selected.len()),
+                    group_digits(ticked)
+                );
+                ui.label(RichText::new(text).weak());
+            });
         });
     }
 
@@ -304,6 +590,20 @@ impl RustyApp {
         let text_height = egui::TextStyle::Body.resolve(ui.style()).size + 6.0;
         let warn = Color32::from_rgb(0xFF, 0x40, 0x40);
         let mut clicked: Option<(usize, egui::Modifiers)> = None;
+        let mut secondary: Option<usize> = None;
+        let mut row_action: Option<RowAction> = None;
+        let terms = Query::parse(&self.search).highlights();
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let text_color = ui.visuals().text_color();
+        let mark = if ui.visuals().dark_mode {
+            Color32::from_rgba_unmultiplied(0, 160, 40, 110)
+        } else {
+            Color32::from_rgba_unmultiplied(120, 230, 120, 160)
+        };
+        let label = |ui: &mut egui::Ui, text: &str| {
+            ui.label(highlight_job(text, &terms, font.clone(), text_color, mark));
+        };
+        let selection_count = self.selected.len();
 
         let headers: [(&str, SortColumn); 11] = [
             ("Process", SortColumn::Process),
@@ -348,67 +648,131 @@ impl RustyApp {
                             let index = rows[row.index()];
                             row.set_selected(self.selected.contains(&index));
                             let game = &mut self.games[index];
+                            let edit = |ui: &mut egui::Ui, value: &mut String, color: Color32| {
+                                let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
+                                    let job = highlight_job(buf.as_str(), &terms, font.clone(), color, mark);
+                                    ui.ctx().fonts_mut(|f| f.layout_job(job))
+                                };
+                                ui.add(
+                                    egui::TextEdit::singleline(value)
+                                        .frame(egui::Frame::NONE)
+                                        .desired_width(f32::INFINITY)
+                                        .layouter(&mut layouter),
+                                )
+                            };
                             row.col(|ui| {
                                 let mut process = game.is_process();
                                 if ui.checkbox(&mut process, "").changed() {
                                     game.set_process(process);
                                 }
                             });
+                            row.col(|ui| label(ui, &game.title_id));
+                            row.col(|ui| label(ui, &game.version));
+                            row.col(|ui| label(ui, &game.region));
                             row.col(|ui| {
-                                ui.label(&game.title_id);
+                                edit(ui, &mut game.title_name, text_color);
                             });
                             row.col(|ui| {
-                                ui.label(&game.version);
-                            });
-                            row.col(|ui| {
-                                ui.label(&game.region);
-                            });
-                            row.col(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut game.title_name)
-                                        .frame(egui::Frame::NONE)
-                                        .desired_width(f32::INFINITY),
-                                );
-                            });
-                            row.col(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut game.letter)
-                                        .frame(egui::Frame::NONE)
-                                        .desired_width(f32::INFINITY),
-                                );
+                                edit(ui, &mut game.letter, text_color);
                             });
                             let valid =
                                 [game.is_valid_xbe_title(), game.is_valid_folder_name(), game.is_valid_iso_name()];
+                            let mut name_cells = Vec::new();
                             for (field, ok) in
                                 [&mut game.xbe_title, &mut game.folder_name, &mut game.iso_name].into_iter().zip(valid)
                             {
                                 row.col(|ui| {
-                                    let mut edit = egui::TextEdit::singleline(field)
-                                        .frame(egui::Frame::NONE)
-                                        .desired_width(f32::INFINITY);
-                                    if !ok {
-                                        edit = edit.text_color(warn);
-                                    }
-                                    ui.add(edit);
+                                    name_cells.push(edit(ui, field, if ok { text_color } else { warn }));
                                 });
                             }
-                            row.col(|ui| {
-                                ui.label(&game.iso_checksum);
-                            });
+                            // Hovering the names shows where Process will write this game.
+                            if name_cells.iter().any(egui::Response::hovered) {
+                                let preview = match output_names(game, &self.config) {
+                                    Ok(names) => format!("Output: {}", names.image_path(&self.config).display()),
+                                    Err(e) => format!("Cannot process: {e}"),
+                                };
+                                for cell in name_cells {
+                                    cell.on_hover_text(&preview);
+                                }
+                            }
+                            row.col(|ui| label(ui, &game.iso_checksum));
                             row.col(|ui| {
                                 if game.info.starts_with("http") {
                                     ui.hyperlink(&game.info);
                                 } else {
-                                    ui.label(&game.info);
+                                    label(ui, &game.info);
                                 }
                             });
-                            if row.response().clicked() {
-                                clicked = Some((index, ui_modifiers(&row.response())));
+                            let response = row.response();
+                            if response.clicked() {
+                                clicked = Some((index, ui_modifiers(&response)));
                             }
+                            if response.secondary_clicked() {
+                                secondary = Some(index);
+                            }
+                            response.context_menu(|ui| {
+                                let n = selection_count.max(1);
+                                let rows_text = if n == 1 { "row".to_string() } else { format!("{n} rows") };
+                                for (text, action) in [
+                                    (format!("☑ Tick {rows_text} for processing"), RowAction::Tick(true)),
+                                    (format!("☐ Untick {rows_text}"), RowAction::Tick(false)),
+                                    (format!("⇄ Invert ticks on {rows_text}"), RowAction::InvertTick),
+                                ] {
+                                    if ui.button(text).clicked() {
+                                        row_action = Some(action);
+                                    }
+                                }
+                                ui.separator();
+                                if ui.button("Copy Title ID").clicked() {
+                                    row_action = Some(RowAction::CopyTitleIds);
+                                }
+                                if ui.button("Copy Rows (tab separated)").clicked() {
+                                    row_action = Some(RowAction::CopyRows);
+                                }
+                                if ui.button("📂 Open Output Folder").clicked() {
+                                    row_action = Some(RowAction::OpenOutput);
+                                }
+                                ui.separator();
+                                if ui.button("Select All Shown (Ctrl+A)").clicked() {
+                                    row_action = Some(RowAction::SelectAll);
+                                }
+                            });
                         });
                     });
             });
         });
+
+        // Right-clicking outside the selection selects just that row, like a file manager.
+        if let Some(index) = secondary
+            && !self.selected.contains(&index)
+        {
+            self.selected.clear();
+            self.selected.insert(index);
+            self.anchor = Some(index);
+        }
+        let ctx = ui.ctx().clone();
+        if let Some(action) = row_action {
+            self.apply_row_action(action, &rows, &ctx);
+        }
+        // Grid shortcuts, while no text field has the keyboard.
+        if !ctx.text_edit_focused() && self.plan.is_none() && self.job.is_none() {
+            let (select_all, clear, toggle) = ctx.input_mut(|i| {
+                (
+                    i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::A)),
+                    i.key_pressed(egui::Key::Escape),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Space),
+                )
+            });
+            if select_all {
+                self.selected.extend(&rows);
+            }
+            if clear {
+                self.selected.clear();
+            }
+            if toggle && !self.selected.is_empty() {
+                self.apply_row_action(RowAction::InvertTick, &rows, &ctx);
+            }
+        }
 
         if let Some((index, modifiers)) = clicked {
             if modifiers.shift
@@ -521,13 +885,15 @@ impl RustyApp {
             }
             let ctx = ui.ctx().clone();
             if ui.button("Scan Output").clicked() {
-                self.start_job(JobKind::Scan, &ctx);
+                self.start_job(JobKind::Scan, None, &ctx);
             }
             if ui.button("Attach Update").clicked() {
-                self.start_job(JobKind::AttachUpdate, &ctx);
+                self.start_job(JobKind::AttachUpdate, None, &ctx);
             }
-            if ui.button("Process").clicked() {
-                self.start_job(JobKind::Process, &ctx);
+            let process = egui::Button::new(RichText::new("▶ Process").strong()).fill(ACCENT);
+            if ui.add(process).on_hover_text("Check the input folder, then process the ticked games (Ctrl+P)").clicked()
+            {
+                self.start_process(&ctx);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(egui::Button::new(credits_text(ui))).clicked() {
@@ -538,15 +904,57 @@ impl RustyApp {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
-        if let Some(job) = &mut self.job
-            && let Some(games) = job.ui(ctx)
+        if self.plan.is_none()
+            && self.job.is_none()
+            && ctx
+                .input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::P)))
         {
-            if let Some(updated) = games {
-                for (game, new) in self.games.iter_mut().zip(updated) {
-                    game.process = new.process;
+            self.start_process(ctx);
+        }
+
+        if let Some(plan) = &mut self.plan {
+            match plan.ui(ctx, &self.games) {
+                PlanAction::None => {}
+                PlanAction::Close => self.plan = None,
+                PlanAction::Tick(indices) => indices.iter().for_each(|&i| self.games[i].set_process(true)),
+                PlanAction::Process(files) => {
+                    self.plan = None;
+                    self.start_job(JobKind::Process, Some(files), ctx);
                 }
             }
-            self.job = None;
+        }
+
+        if let Some(job) = &mut self.job {
+            if job.take_finished() && !ctx.input(|i| i.focused) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
+            }
+            let action = job.ui(ctx);
+            if let Some(job) = &self.job {
+                self.taskbar.set(job.taskbar_state());
+            }
+            let (games, retry) = match action {
+                JobAction::None => (None, None),
+                JobAction::Closed(games) => (Some(games), None),
+                JobAction::Retry(games, files) => (Some(games), Some(files)),
+            };
+            if let Some(games) = games {
+                if let Some(updated) = games {
+                    for (game, new) in self.games.iter_mut().zip(updated) {
+                        game.process = new.process;
+                    }
+                }
+                self.job = None;
+                self.taskbar.set(TaskbarState::None);
+                if let Some(files) = retry {
+                    self.start_job(JobKind::Process, Some(files), ctx);
+                }
+            }
+        } else if let Some(plan) = &self.plan {
+            self.taskbar.set(if plan.checking() { TaskbarState::Busy } else { TaskbarState::None });
+        } else {
+            self.taskbar.set(TaskbarState::None);
         }
 
         if let Some(message) = &self.message {
@@ -571,12 +979,15 @@ impl RustyApp {
         }
     }
 
-    /// Team Resurgent splash, faded out over the main window on start-up.
+    /// Split start-up splash (Team Resurgent | Team Madmen code rain), faded out over the main window.
     fn splash(&mut self, ctx: &egui::Context) {
-        let Some((texture, start)) = &self.splash else {
+        let Some(splash) = &mut self.splash else {
             return;
         };
-        let t = start.elapsed().as_secs_f32();
+        let now = Instant::now();
+        let dt = now.duration_since(splash.last).as_secs_f32().min(0.1);
+        splash.last = now;
+        let t = now.duration_since(splash.start).as_secs_f32();
         let alpha = if t < SPLASH_HOLD { 1.0 } else { 1.0 - ((t - SPLASH_HOLD) / SPLASH_FADE).min(1.0) };
         if alpha <= 0.0 {
             self.splash = None;
@@ -589,14 +1000,34 @@ impl RustyApp {
             .show(ctx, |ui| {
                 let (rect, response) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
                 let bg = ctx.global_style().visuals.panel_fill;
-                ui.painter().rect_filled(rect, 0.0, bg.gamma_multiply(alpha));
-                let side = 600.0f32.min(rect.width()).min(rect.height());
-                let image_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(side, side));
+                let (left, right) = rect.split_left_right_at_fraction(0.5);
+                ui.painter().rect_filled(left, 0.0, bg.gamma_multiply(alpha));
+                ui.painter().rect_filled(right, 0.0, Color32::BLACK.gamma_multiply(alpha));
+
+                let side = 600.0f32.min(left.width() - 40.0).min(left.height() - 40.0).max(0.0);
+                let image_rect = egui::Rect::from_center_size(left.center(), egui::vec2(side, side));
                 ui.painter().image(
-                    texture.id(),
+                    splash.texture.id(),
                     image_rect,
                     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                     Color32::WHITE.gamma_multiply(alpha),
+                );
+
+                let size = right.size();
+                if splash.rain.as_ref().is_none_or(|(_, s)| *s != size) {
+                    let seed = splash.start.elapsed().as_nanos() as u64 ^ 0x9E37_79B9_7F4A_7C15;
+                    let rain = CodeRain::new(ctx, size.x, size.y, seed).with_title_delay(SPLASH_TITLE_DELAY);
+                    splash.rain = Some((rain, size));
+                }
+                if let Some((rain, _)) = &mut splash.rain {
+                    rain.update(dt);
+                    rain.paint(&ui.painter().with_clip_rect(right), right.min, size.x, size.y, alpha);
+                }
+                // Thin green seam between the two halves.
+                ui.painter().vline(
+                    right.min.x,
+                    right.y_range(),
+                    egui::Stroke::new(2.0, Color32::from_rgb(0, 160, 50).gamma_multiply(alpha)),
                 );
                 response
             })
@@ -628,6 +1059,19 @@ fn credits_text(ui: &egui::Ui) -> egui::text::LayoutJob {
     job
 }
 
+/// 12345 -> "12,345"
+fn group_digits(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn ui_modifiers(response: &egui::Response) -> egui::Modifiers {
     response.ctx.input(|i| i.modifiers)
 }
@@ -648,5 +1092,42 @@ impl eframe::App for RustyApp {
         self.dialogs(&ctx);
         self.splash(&ctx);
         self.save_config_if_changed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn game(title: &str, region: &str, id: &str) -> GameData {
+        GameData { title_name: title.into(), region: region.into(), title_id: id.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn query_matches_any_column_and_keyed_terms() {
+        let halo = game("Halo 2", "USA", "4D530064");
+        let q = Query::parse("halo region:usa");
+        assert!(q.matches(&halo, false));
+        assert!(!Query::parse("halo region:pal").matches(&halo, false));
+        assert!(Query::parse("4d53").matches(&halo, false));
+        assert!(!Query::parse("is:selected").matches(&halo, false));
+        assert!(Query::parse("is:selected").matches(&halo, true));
+        // Unknown keys are plain text.
+        assert!(!Query::parse("foo:bar").matches(&halo, false));
+    }
+
+    #[test]
+    fn highlight_splits_matches() {
+        let job = highlight_job("Halo 2 Halo", &["halo".into()], egui::FontId::default(), Color32::WHITE, Color32::RED);
+        let marked = job.sections.iter().filter(|s| s.format.background == Color32::RED).count();
+        assert_eq!(marked, 2);
+        assert_eq!(job.text, "Halo 2 Halo");
+    }
+
+    #[test]
+    fn digits_are_grouped() {
+        assert_eq!(group_digits(0), "0");
+        assert_eq!(group_digits(1024), "1,024");
+        assert_eq!(group_digits(1234567), "1,234,567");
     }
 }

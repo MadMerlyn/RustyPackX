@@ -32,6 +32,25 @@ pub struct Repacker<'r, 'a> {
     cancel: &'r AtomicBool,
     section: Option<String>,
     save: SaveTarget,
+    /// What happened to the file being processed, for its [`FileOutcome`].
+    last_fail: Option<(LogLevel, String)>,
+    last_game: Option<usize>,
+    last_folder: Option<PathBuf>,
+}
+
+/// The result of one input file of a Process run.
+#[derive(Debug, Clone)]
+pub struct FileOutcome {
+    pub input: PathBuf,
+    /// The database entry the file matched, if any.
+    pub game: Option<usize>,
+    /// `Completed`, `Skipped`, `NotFound`, `Error`, or `Info` when cancelled.
+    pub level: LogLevel,
+    pub message: String,
+    pub input_bytes: u64,
+    /// Total size of the output folder (0 unless completed).
+    pub output_bytes: u64,
+    pub output_folder: Option<PathBuf>,
 }
 
 /// Why a file was not turned into an output folder.
@@ -51,7 +70,7 @@ impl<'r, 'a> Repacker<'r, 'a> {
         save: SaveTarget,
     ) -> Self {
         let section = section.filter(|s| !crate::is_all_sections(s)).map(str::to_string);
-        Self { reporter, cancel, section, save }
+        Self { reporter, cancel, section, save, last_fail: None, last_game: None, last_folder: None }
     }
 
     fn cancelled(&self) -> bool {
@@ -59,16 +78,25 @@ impl<'r, 'a> Repacker<'r, 'a> {
     }
 
     fn fail<T>(&mut self, level: LogLevel, message: impl Into<String>) -> Step<T> {
+        let message = message.into();
+        self.last_fail = Some((level, message.clone()));
         self.reporter.log(level, message);
         Err(Skip::Logged)
     }
 
     /// Processes every image / archive in the input folder.
-    pub fn run(&mut self, games: &mut [GameData], config: &Config) {
+    pub fn run(&mut self, games: &mut [GameData], config: &Config) -> Vec<FileOutcome> {
+        let files = find_inputs(Path::new(&config.input_path), config.recurse_input);
+        self.run_files(&files, games, config)
+    }
+
+    /// Processes the given input files (from [`find_inputs`] or a pre-flight plan).
+    pub fn run_files(&mut self, files: &[PathBuf], games: &mut [GameData], config: &Config) -> Vec<FileOutcome> {
         let start = Instant::now();
+        let mut outcomes = Vec::new();
         if let Err(message) = validate_paths(config) {
             self.reporter.log(LogLevel::Error, message);
-            return;
+            return outcomes;
         }
         let section = self.section.clone();
         let missing_crcs =
@@ -80,14 +108,43 @@ impl<'r, 'a> Repacker<'r, 'a> {
             );
             self.reporter.blank();
         }
+        let sizes: Vec<u64> = files.iter().map(|f| input_size(f)).collect();
         self.reporter.progress = Default::default();
+        self.reporter.progress.bytes_total = sizes.iter().sum();
         self.reporter.send();
 
-        let files = find_inputs(Path::new(&config.input_path), config.recurse_input);
+        let mut base = 0;
         for (i, file) in files.iter().enumerate() {
+            self.reporter.begin_item(base, sizes[i]);
             self.reporter
                 .set_overall(i as f32 / files.len() as f32, format!("Processing {} of {}", i + 1, files.len()));
-            if let Some(index) = self.process_file(file, games, config, missing_crcs == 0) {
+            (self.last_fail, self.last_game, self.last_folder) = (None, None, None);
+            let processed = self.process_file(file, games, config, missing_crcs == 0);
+            base += sizes[i];
+            let mut outcome = FileOutcome {
+                input: file.clone(),
+                game: self.last_game,
+                level: LogLevel::Completed,
+                message: String::new(),
+                input_bytes: sizes[i],
+                output_bytes: 0,
+                output_folder: None,
+            };
+            match (processed, self.last_fail.take()) {
+                (Some(_), _) => {
+                    outcome.output_folder = self.last_folder.take();
+                    outcome.output_bytes = outcome.output_folder.as_deref().map(folder_size).unwrap_or(0);
+                }
+                (None, Some((level, message))) => (outcome.level, outcome.message) = (level, message),
+                (None, None) if self.cancelled() => {
+                    (outcome.level, outcome.message) = (LogLevel::Info, "Cancelled.".into())
+                }
+                (None, None) => {
+                    (outcome.level, outcome.message) = (LogLevel::Error, "Failed, see the log for details.".into())
+                }
+            }
+            outcomes.push(outcome);
+            if let Some(index) = processed {
                 games[index].set_process(false);
                 if matches!(self.save, SaveTarget::Default)
                     && let Err(e) = gamedata::save(games)
@@ -108,13 +165,14 @@ impl<'r, 'a> Repacker<'r, 'a> {
             LogLevel::Done,
             format!("Completed Processing List (Time Taken {}).", format_elapsed(start.elapsed())),
         );
+        outcomes
     }
 
     /// Returns the database index of a successfully processed game.
     fn process_file(&mut self, input: &Path, games: &[GameData], config: &Config, has_all_crcs: bool) -> Option<usize> {
         let name = file_name(input);
         if !input.is_file() {
-            self.reporter.log(LogLevel::NotFound, format!("Not found as '{name}' does not exist."));
+            let _: Step<()> = self.fail(LogLevel::NotFound, format!("Not found as '{name}' does not exist."));
             return None;
         }
         self.reporter.log(LogLevel::Info, format!("Processing '{name}'..."));
@@ -133,14 +191,12 @@ impl<'r, 'a> Repacker<'r, 'a> {
 
     /// Finds the database entry for a game's XBE and checks it is selected for processing.
     fn identify(&mut self, xbe_data: &[u8], games: &[GameData], input: &Path) -> Step<usize> {
-        let Ok(cert) = xbe::read_certificate(xbe_data) else {
+        let Ok(found) = match_xbe(xbe_data, games, self.section.as_deref()) else {
             return self.fail(LogLevel::Error, "Unable to get data from default.xbe.");
         };
-        let (title_id, region, version) =
-            (format!("{:08X}", cert.title_id), cert.region_string(), format!("{:08X}", cert.version));
-        let section = self.section.as_deref();
         let name = file_name(input);
-        match games.iter().position(|g| g.in_section(section) && g.matches(&title_id, &region, &version)) {
+        self.last_game = found;
+        match found {
             Some(i) if games[i].is_process() => Ok(i),
             Some(_) => self.fail(
                 LogLevel::Skipped,
@@ -155,33 +211,11 @@ impl<'r, 'a> Repacker<'r, 'a> {
 
     /// Resolves (and recreates) the output folder for a game.
     fn prepare_output(&mut self, game: &GameData, config: &Config) -> Step<OutputNames> {
-        for (field, value) in [
-            ("Region", &game.region),
-            ("XBE title", &game.xbe_title),
-            ("Folder name", &game.folder_name),
-            ("ISO name", &game.iso_name),
-            ("Letter", &game.letter),
-        ] {
-            if value.is_empty() {
-                return self.fail(LogLevel::Error, format!("{field} is empty in dataset."));
-            }
-        }
-        if [&game.folder_name, &game.iso_name, &game.region, &game.letter]
-            .iter()
-            .any(|v| v.contains(['/', '\\']) || v.as_str() == "." || v.as_str() == "..")
-        {
-            return self.fail(LogLevel::Error, "Dataset names must not contain path separators.");
-        }
-        let mut output = PathBuf::from(&config.output_path);
-        match config.grouping_option {
-            GroupingOption::None => {}
-            GroupingOption::Region => output.push(&game.region),
-            GroupingOption::Letter => output.push(&game.letter),
-            GroupingOption::RegionLetter => output.extend([&game.region, &game.letter]),
-            GroupingOption::LetterRegion => output.extend([&game.letter, &game.region]),
-        }
-        let case = |s: &str| if config.uppercase { s.to_uppercase() } else { s.to_string() };
-        let folder = output.join(case(&game.folder_name));
+        let names = match output_names(game, config) {
+            Ok(n) => n,
+            Err(message) => return self.fail(LogLevel::Error, message),
+        };
+        let folder = names.folder.clone();
         if folder.exists() && fs::remove_dir_all(&folder).is_err() {
             return self.fail(
                 LogLevel::Error,
@@ -191,7 +225,8 @@ impl<'r, 'a> Repacker<'r, 'a> {
         if let Err(e) = fs::create_dir_all(&folder) {
             return self.fail(LogLevel::Error, format!("Unable to create '{}': {e}", folder.display()));
         }
-        Ok(OutputNames { folder, iso_name: case(&game.iso_name), xbe_title: case(&game.xbe_title) })
+        self.last_folder = Some(folder);
+        Ok(names)
     }
 
     /// Writes default.xbe, default.tbn and trainer.etm.
@@ -328,14 +363,9 @@ impl<'r, 'a> Repacker<'r, 'a> {
         }
 
         // Quick check against the database by ISO CRC before spending time extracting.
-        let crc = entry.crc.map(|c| format!("{c:08X}"));
-        let known = crc.as_ref().and_then(|crc| {
-            games.iter().find(|g| {
-                g.in_section(self.section.as_deref())
-                    && !g.iso_checksum.is_empty()
-                    && format!("{:0>8}", g.iso_checksum).eq_ignore_ascii_case(crc)
-            })
-        });
+        let known_index = entry.crc.and_then(|crc| match_crc(games, self.section.as_deref(), crc));
+        self.last_game = known_index;
+        let known = known_index.map(|i| &games[i]);
         let wanted = known.map(GameData::is_process).unwrap_or(!has_all_crcs);
         if !wanted {
             return match known {
@@ -402,10 +432,97 @@ impl<'r, 'a> Repacker<'r, 'a> {
     }
 }
 
-struct OutputNames {
-    folder: PathBuf,
-    iso_name: String,
-    xbe_title: String,
+/// Where a game's output goes.
+#[derive(Debug, Clone)]
+pub struct OutputNames {
+    pub folder: PathBuf,
+    pub iso_name: String,
+    pub xbe_title: String,
+}
+
+impl OutputNames {
+    /// The image file inside the folder (before any `.1` / `.2` split suffix).
+    pub fn image_path(&self, config: &Config) -> PathBuf {
+        let ext = match config.compress_option {
+            CompressOption::Cci => "cci",
+            CompressOption::None => "iso",
+        };
+        self.folder.join(format!("{}.{ext}", self.iso_name))
+    }
+}
+
+/// Works out a game's output folder and names from the config, without touching the disk.
+pub fn output_names(game: &GameData, config: &Config) -> Result<OutputNames, String> {
+    for (field, value) in [
+        ("Region", &game.region),
+        ("XBE title", &game.xbe_title),
+        ("Folder name", &game.folder_name),
+        ("ISO name", &game.iso_name),
+        ("Letter", &game.letter),
+    ] {
+        if value.is_empty() {
+            return Err(format!("{field} is empty in dataset."));
+        }
+    }
+    if [&game.folder_name, &game.iso_name, &game.region, &game.letter]
+        .iter()
+        .any(|v| v.contains(['/', '\\']) || v.as_str() == "." || v.as_str() == "..")
+    {
+        return Err("Dataset names must not contain path separators.".into());
+    }
+    let mut output = PathBuf::from(&config.output_path);
+    match config.grouping_option {
+        GroupingOption::None => {}
+        GroupingOption::Region => output.push(&game.region),
+        GroupingOption::Letter => output.push(&game.letter),
+        GroupingOption::RegionLetter => output.extend([&game.region, &game.letter]),
+        GroupingOption::LetterRegion => output.extend([&game.letter, &game.region]),
+    }
+    let case = |s: &str| if config.uppercase { s.to_uppercase() } else { s.to_string() };
+    Ok(OutputNames {
+        folder: output.join(case(&game.folder_name)),
+        iso_name: case(&game.iso_name),
+        xbe_title: case(&game.xbe_title),
+    })
+}
+
+/// Finds the database entry for a default.xbe. `Err` when the certificate cannot be read.
+pub(crate) fn match_xbe(xbe_data: &[u8], games: &[GameData], section: Option<&str>) -> Result<Option<usize>, ()> {
+    let cert = xbe::read_certificate(xbe_data).map_err(|_| ())?;
+    let (title_id, region, version) =
+        (format!("{:08X}", cert.title_id), cert.region_string(), format!("{:08X}", cert.version));
+    Ok(games.iter().position(|g| g.in_section(section) && g.matches(&title_id, &region, &version)))
+}
+
+/// Finds the database entry whose ISO checksum is `crc`.
+pub(crate) fn match_crc(games: &[GameData], section: Option<&str>, crc: u32) -> Option<usize> {
+    let crc = format!("{crc:08X}");
+    games.iter().position(|g| {
+        g.in_section(section)
+            && !g.iso_checksum.is_empty()
+            && format!("{:0>8}", g.iso_checksum).eq_ignore_ascii_case(&crc)
+    })
+}
+
+/// Size of an input: every slice of a split image, or the archive file.
+pub fn input_size(path: &Path) -> u64 {
+    let slices = match extension_lower(path).as_str() {
+        ".iso" | ".cci" | ".cso" => xboxkit::slices_from_file(path),
+        _ => vec![path.to_path_buf()],
+    };
+    slices.iter().filter_map(|p| fs::metadata(p).ok()).map(|m| m.len()).sum()
+}
+
+/// Total size of the files in a folder (recursive).
+pub fn folder_size(folder: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(folder) else { return 0 };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => folder_size(&e.path()),
+            _ => e.metadata().map(|m| m.len()).unwrap_or(0),
+        })
+        .sum()
 }
 
 /// Rename, falling back to copy + delete across drives.
@@ -423,7 +540,7 @@ fn same_path(a: &str, b: &str) -> bool {
         && a.trim_end_matches(['/', '\\']).eq_ignore_ascii_case(b.trim_end_matches(['/', '\\']))
 }
 
-fn validate_paths(config: &Config) -> Result<(), &'static str> {
+pub(crate) fn validate_paths(config: &Config) -> Result<(), &'static str> {
     if config.input_path.is_empty() || !Path::new(&config.input_path).is_dir() {
         return Err("Input path is invalid.");
     }

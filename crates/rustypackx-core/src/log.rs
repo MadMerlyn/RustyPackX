@@ -65,6 +65,10 @@ pub struct ProgressInfo {
     pub progress1_text: String,
     pub progress2: f32,
     pub progress2_text: String,
+    /// Input bytes worked through so far, across the whole run (0 when not tracked).
+    pub bytes_done: u64,
+    /// Total input bytes for the run (0 when not tracked).
+    pub bytes_total: u64,
 }
 
 /// Routes log messages and progress to the caller (and optionally a log file).
@@ -73,6 +77,8 @@ pub struct Reporter<'a> {
     progress_sink: &'a mut dyn FnMut(&ProgressInfo),
     log_file: Option<std::path::PathBuf>,
     pub progress: ProgressInfo,
+    /// Bytes before the current item, and the current item's size, for `bytes_done`.
+    item: (u64, u64),
 }
 
 impl<'a> Reporter<'a> {
@@ -85,7 +91,7 @@ impl<'a> Reporter<'a> {
         if let Some(path) = &log_file {
             let _ = std::fs::remove_file(path);
         }
-        Self { log, progress_sink: progress, log_file, progress: ProgressInfo::default() }
+        Self { log, progress_sink: progress, log_file, progress: ProgressInfo::default(), item: (0, 0) }
     }
 
     pub fn log(&mut self, level: LogLevel, message: impl Into<String>) {
@@ -113,7 +119,17 @@ impl<'a> Reporter<'a> {
         self.send();
     }
 
+    /// Starts byte tracking for an item of `size` bytes that begins `base` bytes into the run.
+    pub fn begin_item(&mut self, base: u64, size: u64) {
+        self.item = (base, size);
+        self.progress.bytes_done = base;
+    }
+
     pub fn set_current(&mut self, value: f32, text: impl Into<String>) {
+        let (base, size) = self.item;
+        let done = base + (size as f64 * value.clamp(0.0, 1.0) as f64) as u64;
+        // Archives run two passes (extract, convert); never let the byte count go backwards.
+        self.progress.bytes_done = self.progress.bytes_done.max(done);
         self.progress.progress2 = value;
         self.progress.progress2_text = text.into();
         self.send();

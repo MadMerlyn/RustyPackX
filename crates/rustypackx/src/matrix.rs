@@ -75,6 +75,8 @@ pub struct CodeRain {
     /// When each title letter stops flickering, relative to the start of the rain.
     title_lock: Vec<f32>,
     title_noise: Vec<char>,
+    /// Seconds of rain before the title starts decoding.
+    title_delay: f32,
     seed: u64,
 }
 
@@ -99,6 +101,7 @@ impl CodeRain {
             time: 0.0,
             title_lock: Vec::new(),
             title_noise: vec![' '; TITLE.chars().count()],
+            title_delay: TITLE_DELAY,
             seed: seed | 1,
         };
         rain.grid = (0..cols * rows).map(|_| rain.random_glyph()).collect();
@@ -110,6 +113,16 @@ impl CodeRain {
             (0..TITLE.chars().count()).map(|i| TITLE_DELAY + i as f32 * TITLE_STAGGER + rain.unit() * 0.5).collect();
         rain.title_lock = stagger;
         rain
+    }
+
+    /// Starts decoding the title after `delay` seconds instead of the default.
+    pub fn with_title_delay(mut self, delay: f32) -> Self {
+        let shift = delay - self.title_delay;
+        for lock in &mut self.title_lock {
+            *lock += shift;
+        }
+        self.title_delay = delay;
+        self
     }
 
     fn next(&mut self) -> u64 {
@@ -179,19 +192,20 @@ impl CodeRain {
     }
 
     fn paint_title(&self, painter: &egui::Painter, origin: Pos2, width: f32, height: f32, alpha: f32) {
-        if self.time < TITLE_DELAY {
+        if self.time < self.title_delay {
             return;
         }
-        let size = 46.0;
-        let advance = size * 0.72;
         let letters: Vec<char> = TITLE.chars().collect();
+        // Shrink the title to fit narrow areas.
+        let size = 46.0f32.min((width - 60.0).max(80.0) / (0.72 * letters.len() as f32));
+        let advance = size * 0.72;
         let total = advance * letters.len() as f32;
         let centre = origin + vec2(width / 2.0, height / 2.0);
         let left = centre.x - total / 2.0;
 
         // Dark band so the title reads over the rain.
-        let band = ((self.time - TITLE_DELAY) / 1.0).clamp(0.0, 1.0) * 0.75 * alpha;
-        let band_rect = egui::Rect::from_center_size(centre, vec2(total + 60.0, size + 30.0));
+        let band = ((self.time - self.title_delay) / 1.0).clamp(0.0, 1.0) * 0.75 * alpha;
+        let band_rect = egui::Rect::from_center_size(centre, vec2(total + size * 1.3, size * 1.65));
         painter.rect_filled(band_rect, 6.0, Color32::BLACK.gamma_multiply(band));
 
         let title_font = FontId::monospace(size);
@@ -211,7 +225,8 @@ impl CodeRain {
             let flash = (1.0 - since / 0.4).clamp(0.0, 1.0);
             let pulse = 0.85 + 0.15 * (self.time * 2.2 + i as f32 * 0.6).sin();
             let glow = Color32::from_rgb(0, 255, 70).gamma_multiply(0.35 * alpha * pulse);
-            for offset in [vec2(-2.0, 0.0), vec2(2.0, 0.0), vec2(0.0, -2.0), vec2(0.0, 2.0)] {
+            let g_off = (size / 23.0).max(1.0);
+            for offset in [vec2(-g_off, 0.0), vec2(g_off, 0.0), vec2(0.0, -g_off), vec2(0.0, g_off)] {
                 painter.text(pos + offset, egui::Align2::CENTER_CENTER, letter, title_font.clone(), glow);
             }
             let g = 255;

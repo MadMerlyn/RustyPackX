@@ -3468,10 +3468,12 @@ dependencies = [
  "egui_extras",
  "embed-resource",
  "image",
+ "raw-window-handle",
  "rfd",
  "rodio",
  "rustfft",
  "rustypackx-core",
+ "windows",
 ]
 
 [[package]]

@@ -6,6 +6,7 @@ pub mod config;
 pub mod gamedata;
 mod json;
 pub mod log;
+pub mod preflight;
 pub mod repacker;
 pub mod resources;
 pub mod scanner;
@@ -23,6 +24,18 @@ pub const ALL_SECTIONS_LEGACY: &str = "[AllSections]";
 
 pub fn is_all_sections(section: &str) -> bool {
     section.is_empty() || section.eq_ignore_ascii_case(ALL_SECTIONS) || section == ALL_SECTIONS_LEGACY
+}
+
+/// Formats a byte count as `512 KB`, `3.4 GB`...
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 { format!("{bytes} B") } else { format!("{value:.1} {}", UNITS[unit]) }
 }
 
 /// Formats elapsed time as `HH:MM:SS`.

@@ -6,6 +6,8 @@ mod app;
 mod cracktro;
 mod jobs;
 mod matrix;
+mod plan;
+mod taskbar;
 
 use eframe::egui;
 
