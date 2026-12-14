@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = ["crates/xboxkit", "crates/rustypackx-core", "crates/rustypackx-shell", "crates/rustypackx"]
+
+[workspace.package]
+version = "2.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+authors = ["Team Resurgent", "RustyPackX contributors"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# LZ4-HC level 12 is very slow unoptimised; keep debug builds usable.
+[profile.dev.package."*"]
+opt-level = 3

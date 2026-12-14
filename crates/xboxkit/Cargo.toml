@@ -1,0 +1,14 @@
+[package]
+name = "xboxkit"
+description = "Original Xbox disc image (XISO / CCI), XBE and XPR handling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "png"] }
+lz4-sys = { version = "1.11.1", default-features = false }
+rayon = "1.12.0"
+sha2 = { version = "0.11.3", default-features = false }
+thiserror = "2.0.21"

@@ -1,3 +1,60 @@
+# RustyPackX
+
+RustyPackX is a reimplementation of Repackinator in Rust. It covers the repacking engine, the
+parts of XboxToolkit that Repackinator uses, the command line tool and the desktop app. The original C#
+projects remain in this repository as a reference until the port is signed off.
+
+| Crate | Replaces | Output |
+| --- | --- | --- |
+| `crates/xboxkit` | XboxToolkit 1.3.2: XDVDFS, ISO/CCI containers, convert/pack, XBE, XPR | library |
+| `crates/rustypackx-core` | Repackinator.Core: RepackList, config, repack / scan / attach update | library |
+| `crates/rustypackx-shell` | Repackinator.Shell (same `-a=action` syntax, Explorer context menu) | `rustypackx-shell.exe` |
+| `crates/rustypackx` | Repackinator (Avalonia): egui app, including the cracktro with music | `rustypackx.exe` |
+
+### Building
+
+Requires Rust 1.88+ and a C/C++ compiler (MSVC on Windows), because LZ4 and UnRAR are built from C sources.
+
+```
+cargo build --release          # target/release/rustypackx.exe and rustypackx-shell.exe
+cargo test --workspace
+```
+
+`config.json` and `RepackList.json` live next to the executables, as before, and existing files from
+Repackinator are read as they are.
+
+### Compatibility with Repackinator 2.1.0
+
+These outputs were checked byte for byte against the C# build (XboxToolkit 1.3.2): folder packing (apart
+from the creation timestamp), ISO/CCI conversion with every scrub/trim option (including LZ4-HC output),
+repacked ISO/CCI and `default.xbe`, extraction, checksums, and XPR title-image decoding for all seven texture
+formats. `default.tbn` has the same pixels, but its bytes differ because the image encoders differ. CCI
+compression runs in parallel and is about 3.5x faster.
+
+These Repackinator bugs are fixed in RustyPackX:
+
+- Archives (.zip/.7z/.rar) are processed. Repackinator 2.1.0 fails every archive with "Unable to mount container".
+- When a trainer matches, the trainer-menu attach (`hermes-menu.xbe`) loads. Repackinator threw an exception here.
+  That attach stores its title image as an XPR texture, so the game's own XPR title image is copied in. If the
+  game's image doesn't fit, the default image is kept with a warning instead of the game failing.
+- ISO slices are split at 0xFF000000 everywhere. The archive, Pack and Convert paths split at exactly 4 GiB,
+  which is over the FATX file size limit.
+- Packing a folder that has no subfolders makes a valid image. Before, file data was placed in sectors 0-0x1F
+  and then overwritten with zeros.
+- The ECMA-119 volume descriptor goes into the first slice. Toolkit 1.3.2 wrote it into the last slice, which
+  corrupted split packs.
+- Processing with one list selected no longer overwrites RepackList.json with only that list, and Scan Output
+  works with "All Sections".
+- "Show Invalid" flags names that are too long or contain characters FATX does not allow. The old check was inverted.
+- Attach Update keeps the full XBE title for games not in the database. Before, it kept only the first letter.
+- Sector Info lists each entry once, and extraction refuses names that would escape the output folder.
+- Folder packing streams file data instead of building the whole image in memory.
+
+Other changes: the unreachable download ("leech") mode was dropped, Repack has a new `-e/--trainer` option, and the
+context menu is registered as "RustyPackX".
+
+---
+
 <div align="center">
 
 # Team Resurgent Presents, Repackinator
