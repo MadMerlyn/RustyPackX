@@ -437,10 +437,10 @@ fn convert_action(o: &Parsed) -> ActionResult {
     let mut line = ProgressLine::new(quiet);
     let mut report = |p: f32| line.update(p);
     let mut progress = Progress::new(Some(&mut report), None);
+    let split = if o.flag("n") { 0 } else { FATX_SAFE_SPLIT_POINT };
     let result = if compress {
-        convert::convert_to_cci(&mut container, options, &output_file, 0, &mut progress)
+        convert::convert_to_cci(&mut container, options, &output_file, split, &mut progress)
     } else {
-        let split = if o.flag("n") { 0 } else { FATX_SAFE_SPLIT_POINT };
         convert::convert_to_iso(&mut container, options, &output_file, split, &mut progress)
     };
     if let Err(e) = result {

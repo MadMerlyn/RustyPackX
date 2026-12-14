@@ -40,6 +40,8 @@ These Repackinator bugs are fixed in RustyPackX:
   game's image doesn't fit, the default image is kept with a warning instead of the game failing.
 - ISO slices are split at 0xFF000000 everywhere. The archive, Pack and Convert paths split at exactly 4 GiB,
   which is over the FATX file size limit.
+- CCI output is split the same way (`.1.cci`, `.2.cci`), as Repackinator 1.x did. 2.1.0 never split CCI files,
+  so large games produced a single CCI over the FATX limit (upstream issue #103).
 - Packing a folder that has no subfolders makes a valid image. Before, file data was placed in sectors 0-0x1F
   and then overwritten with zeros.
 - The ECMA-119 volume descriptor goes into the first slice. Toolkit 1.3.2 wrote it into the last slice, which

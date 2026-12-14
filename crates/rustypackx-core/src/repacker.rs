@@ -230,16 +230,17 @@ impl<'r, 'a> Repacker<'r, 'a> {
         let reporter = &mut *self.reporter;
         let mut report = |p: f32| reporter.set_current(p, message);
         let mut progress = Progress::new(Some(&mut report), Some(self.cancel));
+        // Both ISO and CCI output are split to stay under the FATX 4 GiB file size limit.
+        let split = if config.no_split { 0 } else { FATX_SAFE_SPLIT_POINT };
         let result = if compress {
             convert::convert_to_cci(
                 container,
                 options,
                 &names.folder.join(format!("{}.cci", names.iso_name)),
-                0,
+                split,
                 &mut progress,
             )
         } else {
-            let split = if config.no_split { 0 } else { FATX_SAFE_SPLIT_POINT };
             convert::convert_to_iso(
                 container,
                 options,
