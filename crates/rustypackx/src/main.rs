@@ -5,6 +5,7 @@
 mod app;
 mod cracktro;
 mod jobs;
+mod matrix;
 
 use eframe::egui;
 

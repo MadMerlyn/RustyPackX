@@ -530,8 +530,8 @@ impl RustyApp {
                 self.start_job(JobKind::Process, &ctx);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Coded by EqUiNox - Team Resurgent").clicked() {
-                    self.about = Some(Cracktro::new());
+                if ui.add(egui::Button::new(credits_text(ui))).clicked() {
+                    self.about = Some(Cracktro::new(ui.ctx()));
                 }
             });
         });
@@ -606,6 +606,26 @@ impl RustyApp {
         }
         ctx.request_repaint_after(Duration::from_millis(16));
     }
+}
+
+/// Two-line credit for the About button: the original author, then the Rust port in Matrix green.
+fn credits_text(ui: &egui::Ui) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let body = egui::TextStyle::Button.resolve(ui.style());
+    job.append(
+        "Originally coded by EqUiNoX - Team Resurgent
+",
+        0.0,
+        egui::TextFormat { font_id: body.clone(), color: ui.visuals().text_color(), ..Default::default() },
+    );
+    let green = if ui.visuals().dark_mode { Color32::from_rgb(0, 255, 70) } else { Color32::from_rgb(0, 130, 40) };
+    job.append(
+        "Rust port by MadMerlyn",
+        0.0,
+        egui::TextFormat { font_id: egui::FontId::monospace(body.size), color: green, ..Default::default() },
+    );
+    job.halign = egui::Align::Center;
+    job
 }
 
 fn ui_modifiers(response: &egui::Response) -> egui::Modifiers {

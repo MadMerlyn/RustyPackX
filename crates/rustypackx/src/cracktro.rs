@@ -11,13 +11,54 @@ use rodio::Source;
 use rustfft::FftPlanner;
 use rustfft::num_complex::Complex;
 
+use crate::matrix::CodeRain;
+
 const MUSIC: &[u8] = include_bytes!("../assets/Stuart Wilson - Not Another Comic Bakery Remix.mp3");
 const WIDTH: f32 = 600.0;
 const HEIGHT: f32 = 400.0;
-const TICK: Duration = Duration::from_millis(64);
+/// Animation step: half of the original 64 ms, so the classic cracktro runs at 2x speed.
+const TICK: Duration = Duration::from_millis(32);
+/// The credits loop: classic cracktro, fade into the Team Madmen code rain, rain, fade back.
+const CLASSIC_SECONDS: f32 = 40.0;
+const FADE_SECONDS: f32 = 3.0;
+const RAIN_SECONDS: f32 = 12.0;
+const RAIN_IN: f32 = CLASSIC_SECONDS;
+const RAIN_FULL: f32 = RAIN_IN + FADE_SECONDS;
+const RAIN_OUT: f32 = RAIN_FULL + RAIN_SECONDS;
+const CYCLE_SECONDS: f32 = RAIN_OUT + FADE_SECONDS;
+
+/// Where the loop is at a given time.
+struct Phase {
+    cycle: u64,
+    /// Seconds into the current cycle.
+    position: f32,
+    /// Opacity of the code rain over the classic cracktro.
+    rain: f32,
+}
+
+impl Phase {
+    fn at(t: f32) -> Self {
+        let cycle = (t / CYCLE_SECONDS).floor();
+        let position = t - cycle * CYCLE_SECONDS;
+        let rain = if position < RAIN_IN {
+            0.0
+        } else if position < RAIN_FULL {
+            (position - RAIN_IN) / FADE_SECONDS
+        } else if position < RAIN_OUT {
+            1.0
+        } else {
+            1.0 - (position - RAIN_OUT) / FADE_SECONDS
+        };
+        Self { cycle: cycle as u64, position, rain: rain.clamp(0.0, 1.0) }
+    }
+
+    fn classic_visible(&self) -> bool {
+        self.rain < 1.0
+    }
+}
 const FFT_SIZE: usize = 1024;
 
-const MESSAGE: &str = "RustyPackX brought to you by Team Resurgent and in collaboration with Team Cerbios, what application wouldn't be complete without some retro style credits... RustyPackX is a Rust reimplementation of Repackinator, which is Open Source on our GitHub and is open to the Community to contribute to and help evolve the application into something amazing... Music is a remix of the C64 classic Comic Bakery by Stuart Wilson... Coding by EqUiNoX... Application Design by EqUiNoX, HoRnEyDvL, Hazeno... Testing by HoRnEyDvL, Hazeno, Rocky5, navi, Zatchbot... Shout outs in no particular order go to Grizzly Adams, Kekule, Blackbolt, Ryzee119, Xbox7887, Incursion64, Redline99, Empreal96, Fredr1kh, Braxton, Natetronn... Keep your eye out for more future applications from Team Resurgent... Til then, enjoy, and we will see you on our discord................................................................................. ";
+const MESSAGE: &str = "RustyPackX... Repackinator originally coded by EqUiNoX - Team Resurgent... Rust port by MadMerlyn - Team Madmen... Brought to you in collaboration with Team Cerbios, what application wouldn't be complete without some retro style credits... RustyPackX is a Rust reimplementation of Repackinator, which is Open Source on our GitHub and is open to the Community to contribute to and help evolve the application into something amazing... Music is a remix of the C64 classic Comic Bakery by Stuart Wilson... Coding by EqUiNoX... Application Design by EqUiNoX, HoRnEyDvL, Hazeno... Testing by HoRnEyDvL, Hazeno, Rocky5, navi, Zatchbot... Shout outs in no particular order go to Grizzly Adams, Kekule, Blackbolt, Ryzee119, Xbox7887, Incursion64, Redline99, Empreal96, Fredr1kh, Braxton, Natetronn... Keep your eye out for more future applications from Team Resurgent... Til then, enjoy, and we will see you on our discord................................................................................. ";
 
 /// A tiny xorshift RNG; the effect does not need anything better.
 struct Rng(u64);
@@ -210,6 +251,12 @@ pub struct Cracktro {
     last_tick: Instant,
     audio: Option<Audio>,
     message: Vec<char>,
+    /// Start time, moved back when the viewer clicks to skip ahead.
+    started: Instant,
+    last_frame: Instant,
+    rain: CodeRain,
+    /// Which loop cycle `rain` was created for; each cycle decodes the title afresh.
+    rain_cycle: u64,
 }
 
 const CUBE: [[f32; 3]; 8] = [
@@ -226,7 +273,7 @@ const EDGES: [(usize, usize); 12] =
     [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)];
 
 impl Cracktro {
-    pub fn new() -> Self {
+    pub fn new(ctx: &egui::Context) -> Self {
         let seed = Instant::now().elapsed().as_nanos() as u64 ^ 0x9E37_79B9_7F4A_7C15;
         let mut rng = Rng(seed | 1);
         let stars = (0..50)
@@ -246,10 +293,14 @@ impl Cracktro {
             last_tick: Instant::now(),
             audio: Audio::start(),
             message: MESSAGE.chars().collect(),
+            started: Instant::now(),
+            last_frame: Instant::now(),
+            rain: CodeRain::new(ctx, WIDTH, HEIGHT, seed.rotate_left(17)),
+            rain_cycle: 0,
         }
     }
 
-    /// Advances the animation by one 64 ms step.
+    /// Advances the classic animation by one step.
     fn tick(&mut self) {
         let wrap = |a: &mut f32, step: f32| {
             *a += step;
@@ -278,9 +329,26 @@ impl Cracktro {
         }
     }
 
+    /// Seconds since the credits opened (including any skip).
+    fn elapsed(&self) -> f32 {
+        self.started.elapsed().as_secs_f32()
+    }
+
     fn paint(&self, painter: &egui::Painter, origin: Pos2) {
-        let at = |p: Pos2| origin + p.to_vec2();
         painter.rect_filled(egui::Rect::from_min_size(origin, vec2(WIDTH, HEIGHT)), 0.0, Color32::BLACK);
+        let phase = Phase::at(self.elapsed());
+        if phase.classic_visible() {
+            self.paint_classic(painter, origin);
+        }
+        if phase.rain > 0.0 {
+            let area = egui::Rect::from_min_size(origin, vec2(WIDTH, HEIGHT));
+            painter.rect_filled(area, 0.0, Color32::BLACK.gamma_multiply(phase.rain));
+            self.rain.paint(painter, origin, WIDTH, HEIGHT, phase.rain);
+        }
+    }
+
+    fn paint_classic(&self, painter: &egui::Painter, origin: Pos2) {
+        let at = |p: Pos2| origin + p.to_vec2();
 
         // Starfield
         let (sin, cos) = self.stars_angle.to_radians().sin_cos();
@@ -328,9 +396,25 @@ impl Cracktro {
 
     /// Draws the credits dialog. Returns `false` once it is closed.
     pub fn ui(&mut self, ctx: &egui::Context) -> bool {
-        while self.last_tick.elapsed() >= TICK {
-            self.last_tick += TICK;
-            self.tick();
+        let phase = Phase::at(self.elapsed());
+        if phase.classic_visible() {
+            while self.last_tick.elapsed() >= TICK {
+                self.last_tick += TICK;
+                self.tick();
+            }
+        } else {
+            // Paused behind the rain: resume where it left off rather than catching up.
+            self.last_tick = Instant::now();
+        }
+        let dt = self.last_frame.elapsed().as_secs_f32().min(0.1);
+        self.last_frame = Instant::now();
+        if phase.rain > 0.0 {
+            if phase.cycle != self.rain_cycle {
+                let seed = self.rng.next();
+                self.rain = CodeRain::new(ctx, WIDTH, HEIGHT, seed);
+                self.rain_cycle = phase.cycle;
+            }
+            self.rain.update(dt);
         }
         ctx.request_repaint_after(Duration::from_millis(16));
         let mut open = true;
@@ -343,7 +427,18 @@ impl Cracktro {
                     }
                 });
             });
-            let (rect, _) = ui.allocate_exact_size(vec2(WIDTH, HEIGHT), egui::Sense::hover());
+            let (rect, canvas) = ui.allocate_exact_size(vec2(WIDTH, HEIGHT), egui::Sense::click());
+            // Clicking skips ahead: classic -> code rain, code rain -> back to the classic.
+            if canvas.clicked() {
+                let skip = if phase.position < RAIN_IN {
+                    RAIN_IN - phase.position
+                } else if (RAIN_FULL..RAIN_OUT).contains(&phase.position) {
+                    RAIN_OUT - phase.position
+                } else {
+                    0.0
+                };
+                self.started -= Duration::from_secs_f32(skip);
+            }
             let painter = ui.painter_at(rect);
             self.paint(&painter, rect.min);
         });

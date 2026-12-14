@@ -1,6 +1,7 @@
 # RustyPackX
 
-RustyPackX is a reimplementation of Repackinator in Rust. It covers the repacking engine, the
+RustyPackX is a reimplementation of Repackinator in Rust. Repackinator was originally coded by EqUiNoX of
+Team Resurgent; the Rust port is by MadMerlyn of Team Madmen. It covers the repacking engine, the
 parts of XboxToolkit that Repackinator uses, the command line tool and the desktop app. The original C#
 projects remain in this repository as a reference until the port is signed off.
 

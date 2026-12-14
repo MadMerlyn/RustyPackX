@@ -20,7 +20,8 @@ const GLOBAL: [Opt; 3] = [
 
 fn banner() {
     println!("RustyPackX {}", rustypackx_core::VERSION);
-    println!("RustyPackX, a Rust port of Repackinator by EqUiNoX, original xbox utility.");
+    println!("Repackinator originally coded by EqUiNoX - Team Resurgent, original xbox utility.");
+    println!("Rust port by MadMerlyn - Team Madmen.");
     println!("Credits go to {CONTRIBUTORS}.");
     println!();
 }
