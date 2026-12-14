@@ -91,3 +91,48 @@ fn plan_then_process() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn dropped_files_and_outcome_callback() {
+    let root = temp_dir("dropped");
+    let (input, output) = (root.join("in"), root.join("out"));
+    std::fs::create_dir_all(&input).unwrap();
+    std::fs::create_dir_all(&output).unwrap();
+    make_iso(&root, &input.join("game.iso"));
+    // An image sitting inside the Output folder must never be processed (its folder gets replaced).
+    std::fs::copy(input.join("game.iso"), output.join("stray.iso")).unwrap();
+
+    let cert = xbe::read_certificate(resources::HERMES_XBE).unwrap();
+    let mut games: Vec<GameData> = Vec::new();
+    // No Input folder set: dropped files do not need one.
+    let config = Config { output_path: output.display().to_string(), ..Default::default() };
+    let cancel = AtomicBool::new(false);
+    let files = vec![input.join("game.iso"), output.join("stray.iso")];
+
+    let plan = preflight::plan_files(&files, &games, &config, None, &mut |_, _| {}, &cancel).unwrap();
+    assert_eq!(plan[0].status, PlanStatus::NotInList);
+    let xbe = plan[0].xbe.as_ref().expect("identity read from the XBE");
+    assert_eq!(xbe.title_id, format!("{:08X}", cert.title_id));
+    assert!(matches!(plan[1].status, PlanStatus::Problem(_)), "{:?}", plan[1].status);
+
+    // Add it to the list from the XBE identity, as the app's "Add to list" does.
+    games.push(rustypackx_core::gamedata::suggest_entry("Main", &xbe.title_id, &xbe.region, &xbe.version, "Test Game"));
+    let plan = preflight::plan_files(&files, &games, &config, None, &mut |_, _| {}, &cancel).unwrap();
+    assert_eq!(plan[0].status, PlanStatus::Ready);
+
+    let mut seen = Vec::new();
+    let mut on_outcome = |o: &rustypackx_core::repacker::FileOutcome| seen.push((o.input.clone(), o.level));
+    let mut on_log = |_| {};
+    let mut on_progress = |_: &ProgressInfo| {};
+    let mut reporter = Reporter::new(&mut on_log, &mut on_progress, None);
+    let outcomes = Repacker::new(&mut reporter, &cancel, None, SaveTarget::None)
+        .on_outcome(&mut on_outcome)
+        .run_files(&files, &mut games, &config);
+    drop(reporter);
+    assert_eq!(outcomes[0].level, LogLevel::Completed, "{}", outcomes[0].message);
+    assert_eq!(outcomes[1].level, LogLevel::Error);
+    assert!(output.join("stray.iso").exists(), "the stray image was left alone");
+    assert_eq!(seen.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&root);
+}

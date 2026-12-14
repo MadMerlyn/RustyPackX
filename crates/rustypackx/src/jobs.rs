@@ -1,4 +1,4 @@
-//! Background Process / Scan Output / Attach Update runs and their progress dialog.
+//! Background Process / Scan Output / Attach Update runs, shown in a docked panel.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -18,13 +18,11 @@ use rustypackx_core::{
 use crate::app::{ACCENT, open_folder};
 use crate::taskbar::TaskbarState;
 
-/// What the job window asks the app to do.
+/// What a run's panel asks the app to do.
 pub enum JobAction {
     None,
-    /// Closed after finishing; carries the updated database for Process / Scan.
-    Closed(Option<Vec<GameData>>),
-    /// Closed, and Process these files again.
-    Retry(Option<Vec<GameData>>, Vec<PathBuf>),
+    /// Process these files again.
+    Retry(Vec<PathBuf>),
 }
 
 /// Seconds of byte samples used for the speed.
@@ -38,7 +36,7 @@ pub enum JobKind {
 }
 
 impl JobKind {
-    fn title(self) -> &'static str {
+    pub fn title(self) -> &'static str {
         match self {
             Self::Process => "Process",
             Self::Scan => "Scan Output",
@@ -55,30 +53,43 @@ impl JobKind {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogFilter {
+    All,
+    Problems,
+    Errors,
+}
+
 enum Event {
     Log(LogMessage),
     Progress(ProgressInfo),
-    Outcomes(Vec<FileOutcome>),
-    /// The run ended; carries the updated database for Process / Scan.
+    /// One Process input finished.
+    Outcome(FileOutcome),
+    /// The run ended; carries the updated list for Scan.
     Finished(Option<Vec<GameData>>),
 }
 
 pub struct Job {
-    kind: JobKind,
+    pub kind: JobKind,
     events: Receiver<Event>,
     cancel: Arc<AtomicBool>,
     log: Vec<LogMessage>,
     progress: ProgressInfo,
     started: Instant,
     elapsed: Option<Duration>,
-    result: Option<Option<Vec<GameData>>>,
-    close_requested: bool,
+    finished: bool,
+    /// Scan's updated list, until the app takes it.
+    result: Option<Vec<GameData>>,
     outcomes: Vec<FileOutcome>,
+    /// How many outcomes the app has taken.
+    outcomes_taken: usize,
     /// Recent (time, bytes done) samples for the speed and time left.
     samples: VecDeque<(Instant, u64)>,
     output_root: PathBuf,
     /// Set once when the run ends, for the app to call attention to it.
     finished_unseen: bool,
+    log_filter: LogFilter,
+    log_search: String,
 }
 
 impl Job {
@@ -121,11 +132,16 @@ impl Job {
                 JobKind::Process => {
                     let files =
                         files.unwrap_or_else(|| find_inputs(Path::new(&config.input_path), config.recurse_input));
-                    let outcomes =
-                        Repacker::new(&mut reporter, &thread_cancel, section.as_deref(), SaveTarget::Default)
-                            .run_files(&files, &mut games, &config);
-                    let _ = tx.send(Event::Outcomes(outcomes));
-                    Some(games)
+                    let outcome_tx = tx.clone();
+                    let mut on_outcome = move |o: &FileOutcome| {
+                        let _ = outcome_tx.send(Event::Outcome(o.clone()));
+                    };
+                    // The app records finished games in RepackList.json itself, so that saving never
+                    // writes the user's unsaved edits from this run's copy of the list.
+                    Repacker::new(&mut reporter, &thread_cancel, section.as_deref(), SaveTarget::None)
+                        .on_outcome(&mut on_outcome)
+                        .run_files(&files, &mut games, &config);
+                    None
                 }
                 JobKind::Scan => {
                     scanner::scan_output(&mut games, section.as_deref(), &config, &mut reporter, &thread_cancel)
@@ -150,12 +166,15 @@ impl Job {
             progress: ProgressInfo::default(),
             started: Instant::now(),
             elapsed: None,
+            finished: false,
             result: None,
-            close_requested: false,
             outcomes: Vec::new(),
+            outcomes_taken: 0,
             samples: VecDeque::new(),
             output_root,
             finished_unseen: false,
+            log_filter: LogFilter::All,
+            log_search: String::new(),
         }
     }
 
@@ -164,16 +183,55 @@ impl Job {
         std::mem::take(&mut self.finished_unseen)
     }
 
+    /// Outcomes that arrived since the last call.
+    pub fn take_new_outcomes(&mut self) -> Vec<FileOutcome> {
+        let new = self.outcomes[self.outcomes_taken..].to_vec();
+        self.outcomes_taken = self.outcomes.len();
+        new
+    }
+
+    /// Scan's updated list, once.
+    pub fn take_result(&mut self) -> Option<Vec<GameData>> {
+        self.result.take()
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    fn cancelling(&self) -> bool {
+        self.running() && self.cancel.load(Ordering::Relaxed)
+    }
+
     fn failed(&self) -> Vec<&FileOutcome> {
         self.outcomes.iter().filter(|o| o.level == LogLevel::Error).collect()
     }
 
+    fn has_errors(&self) -> bool {
+        !self.failed().is_empty() || self.log.iter().any(|m| m.level == LogLevel::Error)
+    }
+
+    /// Overall progress, by bytes when known.
+    pub fn fraction(&self) -> f32 {
+        let p = &self.progress;
+        if !self.running() {
+            1.0
+        } else if p.bytes_total > 0 {
+            p.bytes_done as f32 / p.bytes_total as f32
+        } else {
+            p.progress1
+        }
+    }
+
     pub fn taskbar_state(&self) -> TaskbarState {
         let p = &self.progress;
-        let fraction = if p.bytes_total > 0 { p.bytes_done as f32 / p.bytes_total as f32 } else { p.progress1 };
         if self.running() {
-            if p.bytes_total == 0 && p.progress1 == 0.0 { TaskbarState::Busy } else { TaskbarState::Progress(fraction) }
-        } else if !self.failed().is_empty() || self.log.iter().any(|m| m.level == LogLevel::Error) {
+            if p.bytes_total == 0 && p.progress1 == 0.0 {
+                TaskbarState::Busy
+            } else {
+                TaskbarState::Progress(self.fraction())
+            }
+        } else if self.has_errors() {
             TaskbarState::Error(1.0)
         } else {
             TaskbarState::Progress(1.0)
@@ -204,11 +262,46 @@ impl Job {
         Some(text)
     }
 
-    fn running(&self) -> bool {
-        self.result.is_none()
+    /// One line for the panel header: "Processing 3 of 12 · 85 MB/s · about 2 min left" or the result.
+    pub fn status_line(&self) -> String {
+        if self.running() {
+            let mut parts = vec![if self.progress.progress1_text.is_empty() {
+                "Starting...".to_string()
+            } else {
+                self.progress.progress1_text.clone()
+            }];
+            if let Some(rate) = self.rate_text() {
+                parts.push(rate);
+            }
+            if self.cancelling() {
+                parts.push("cancelling...".into());
+            }
+            return parts.join(" · ");
+        }
+        let elapsed = format_elapsed(self.elapsed.unwrap_or_default());
+        if self.outcomes.is_empty() {
+            let errors = self.log.iter().filter(|m| m.level == LogLevel::Error).count();
+            return if errors > 0 {
+                format!("Finished with {errors} errors in {elapsed}")
+            } else {
+                format!("Finished in {elapsed}")
+            };
+        }
+        let count = |level| self.outcomes.iter().filter(|o| o.level == level).count();
+        let mut text = format!("Finished in {elapsed}: {} completed", count(LogLevel::Completed));
+        let failed = count(LogLevel::Error);
+        if failed > 0 {
+            text.push_str(&format!(", {failed} failed"));
+        }
+        text
     }
 
-    fn pump(&mut self) {
+    pub fn running(&self) -> bool {
+        !self.finished
+    }
+
+    /// Takes in what the worker thread sent. Call every frame.
+    pub fn pump(&mut self) {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::Log(m) => self.log.push(m),
@@ -223,9 +316,10 @@ impl Job {
                     }
                     self.progress = p;
                 }
-                Event::Outcomes(outcomes) => self.outcomes = outcomes,
+                Event::Outcome(outcome) => self.outcomes.push(outcome),
                 Event::Finished(games) => {
-                    self.result = Some(games);
+                    self.result = games;
+                    self.finished = true;
                     self.elapsed = Some(self.started.elapsed());
                     self.finished_unseen = true;
                 }
@@ -236,7 +330,7 @@ impl Job {
     fn summary(&self) -> String {
         let count = |level| self.log.iter().filter(|m| m.level == level).count();
         format!(
-            "Totals: Warnings = {}, Errors = {}, Skipped = {}, Missing = {}, Completed = {}",
+            "Warnings {} · Errors {} · Skipped {} · Missing {} · Completed {}",
             count(LogLevel::Warning),
             count(LogLevel::Error),
             count(LogLevel::Skipped),
@@ -245,126 +339,124 @@ impl Job {
         )
     }
 
-    /// Draws the dialog.
-    pub fn ui(&mut self, ctx: &egui::Context) -> JobAction {
-        self.pump();
-        if self.close_requested && !self.running() {
-            return JobAction::Closed(self.result.take().flatten());
+    fn log_visible(&self, m: &LogMessage) -> bool {
+        let level_ok = match self.log_filter {
+            LogFilter::All => true,
+            LogFilter::Problems => {
+                matches!(m.level, LogLevel::Warning | LogLevel::Error | LogLevel::NotFound | LogLevel::Skipped)
+            }
+            LogFilter::Errors => m.level == LogLevel::Error,
+        };
+        if !level_ok || (self.log_filter != LogFilter::All && m.level == LogLevel::None) {
+            return false;
+        }
+        self.log_search.is_empty() || m.message.to_lowercase().contains(&self.log_search.to_lowercase())
+    }
+
+    /// The expanded panel: progress (or the results), the log and its filters.
+    pub fn body_ui(&mut self, ui: &mut egui::Ui) -> JobAction {
+        if self.running() {
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
         let mut retry = false;
-        if self.running() {
-            ctx.request_repaint_after(Duration::from_millis(500));
-        }
-
-        let screen = ctx.content_rect();
-        let size = egui::vec2(720.0f32.min(screen.width() - 40.0), 480.0f32.min(screen.height() - 40.0));
-        egui::Modal::new(egui::Id::unique("job")).show(ctx, |ui| {
-            ui.set_width(size.x);
-            ui.set_height(size.y);
-            ui.heading(self.kind.title());
-            ui.add_space(6.0);
-            if !self.running() && !self.outcomes.is_empty() {
-                retry = self.results_ui(ui);
-            } else {
-                let rate = self.rate_text();
-                for (i, (text, value)) in [
-                    (&self.progress.progress1_text, self.progress.progress1),
-                    (&self.progress.progress2_text, self.progress.progress2),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    ui.horizontal(|ui| {
-                        ui.label(if text.is_empty() { " " } else { text.as_str() });
-                        if i == 0
-                            && let Some(rate) = &rate
-                        {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(RichText::new(rate).weak());
-                            });
-                        }
-                    });
-                    let value = if i == 0 && self.progress.bytes_total > 0 {
-                        self.progress.bytes_done as f32 / self.progress.bytes_total as f32
-                    } else {
-                        value
-                    };
-                    ui.add(egui::ProgressBar::new(value.clamp(0.0, 1.0)).show_percentage().fill(ACCENT));
-                }
-            }
-            ui.add_space(8.0);
-
-            let footer = 70.0;
-            let log_height = (ui.available_height() - footer).max(80.0);
-            egui::Frame::group(ui.style()).stroke(egui::Stroke::new(2.0, ACCENT)).show(ui, |ui| {
-                ui.set_height(log_height);
-                TableBuilder::new(ui)
-                    .striped(true)
-                    .stick_to_bottom(true)
-                    .column(Column::exact(70.0))
-                    .column(Column::exact(80.0))
-                    .column(Column::remainder().clip(true))
-                    .max_scroll_height(log_height)
-                    .header(20.0, |mut h| {
-                        for title in ["Time", "Level", "Message"] {
-                            h.col(|ui| {
-                                ui.strong(title);
-                            });
-                        }
-                    })
-                    .body(|body| {
-                        body.rows(18.0, self.log.len(), |mut row| {
-                            let m = &self.log[row.index()];
-                            let blank = m.level == LogLevel::None;
-                            row.col(|ui| {
-                                if !blank {
-                                    ui.label(m.time_string());
-                                }
-                            });
-                            row.col(|ui| {
-                                if !blank {
-                                    ui.label(RichText::new(m.level.as_str()).color(level_color(m.level, ui.visuals())));
-                                }
-                            });
-                            row.col(|ui| {
-                                ui.label(&m.message).on_hover_text(&m.message);
-                            });
+        if !self.running() && !self.outcomes.is_empty() {
+            retry = self.results_ui(ui);
+        } else if self.running() {
+            for (i, (text, value)) in [
+                (&self.progress.progress1_text, self.fraction()),
+                (&self.progress.progress2_text, self.progress.progress2),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                ui.horizontal(|ui| {
+                    ui.label(if text.is_empty() { " " } else { text.as_str() });
+                    if i == 0
+                        && let Some(rate) = self.rate_text()
+                    {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(rate).weak());
                         });
-                    });
-            });
-
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(self.summary());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let elapsed = self.elapsed.unwrap_or_else(|| self.started.elapsed());
-                    ui.label(format!("Total Time: {}", format_elapsed(elapsed)));
+                    }
                 });
-            });
-            ui.horizontal(|ui| {
-                let cancelling = self.running() && self.cancel.load(Ordering::Relaxed);
-                let label = if !self.running() {
-                    "Close"
-                } else if cancelling {
-                    "Cancelling..."
-                } else {
-                    "Cancel"
-                };
-                if ui.add_enabled(!cancelling, egui::Button::new(label)).clicked() {
-                    self.cancel.store(true, Ordering::Relaxed);
-                    self.close_requested = true;
-                }
+                ui.add(egui::ProgressBar::new(value.clamp(0.0, 1.0)).show_percentage().fill(ACCENT));
+            }
+        }
+        ui.add_space(4.0);
+
+        ui.horizontal(|ui| {
+            ui.label("Log");
+            for (filter, label) in
+                [(LogFilter::All, "All"), (LogFilter::Problems, "Problems"), (LogFilter::Errors, "Errors")]
+            {
+                ui.selectable_value(&mut self.log_filter, filter, label);
+            }
+            ui.add(egui::TextEdit::singleline(&mut self.log_search).hint_text("Filter messages").desired_width(200.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Copy Log").clicked() {
                     let text: String = self.log.iter().map(LogMessage::to_log_format).collect();
                     ui.ctx().copy_text(text);
                 }
+                let elapsed = self.elapsed.unwrap_or_else(|| self.started.elapsed());
+                ui.label(RichText::new(format!("{} · {}", self.summary(), format_elapsed(elapsed))).weak());
             });
         });
+
+        let rows: Vec<usize> = (0..self.log.len()).filter(|&i| self.log_visible(&self.log[i])).collect();
+        let log_height = ui.available_height().max(60.0);
+        egui::Frame::group(ui.style()).stroke(egui::Stroke::new(1.0, ACCENT)).show(ui, |ui| {
+            ui.set_height(log_height - 12.0);
+            TableBuilder::new(ui)
+                .id_salt("run-log")
+                .striped(true)
+                .stick_to_bottom(true)
+                .column(Column::exact(70.0))
+                .column(Column::exact(80.0))
+                .column(Column::remainder().clip(true))
+                .max_scroll_height(log_height - 30.0)
+                .header(18.0, |mut h| {
+                    for title in ["Time", "Level", "Message"] {
+                        h.col(|ui| {
+                            ui.strong(title);
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(18.0, rows.len(), |mut row| {
+                        let m = &self.log[rows[row.index()]];
+                        let blank = m.level == LogLevel::None;
+                        row.col(|ui| {
+                            if !blank {
+                                ui.label(m.time_string());
+                            }
+                        });
+                        row.col(|ui| {
+                            if !blank {
+                                ui.label(RichText::new(m.level.as_str()).color(level_color(m.level, ui.visuals())));
+                            }
+                        });
+                        row.col(|ui| {
+                            ui.label(&m.message).on_hover_text(&m.message);
+                        });
+                    });
+                });
+        });
+
         if retry {
-            let files = self.failed().iter().map(|o| o.input.clone()).collect();
-            return JobAction::Retry(self.result.take().flatten(), files);
+            return JobAction::Retry(self.failed().iter().map(|o| o.input.clone()).collect());
         }
         JobAction::None
+    }
+
+    /// Cancel / Close button text for the header.
+    pub fn stop_label(&self) -> Option<&'static str> {
+        if !self.running() {
+            None
+        } else if self.cancelling() {
+            Some("Cancelling...")
+        } else {
+            Some("Cancel")
+        }
     }
 
     /// End-of-run summary for Process. Returns true when Retry was clicked.

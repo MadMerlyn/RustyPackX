@@ -125,3 +125,65 @@ mod tests {
         assert_eq!(normalise(&saved), normalise(text));
     }
 }
+
+/// Cuts `value` to the FATX character set and `max` characters (for suggested names).
+pub fn to_fatx(value: &str, max: usize) -> String {
+    let mut out = String::new();
+    for c in value.chars() {
+        let c = match c {
+            ':' | '/' | '\\' | '|' => '-',
+            c if c.is_whitespace() => ' ',
+            c if utility::validate_fatx(c.encode_utf8(&mut [0; 4])) => c,
+            _ => continue,
+        };
+        if c == ' ' && (out.is_empty() || out.ends_with(' ')) {
+            continue;
+        }
+        out.push(c);
+    }
+    let out: String = out.trim().chars().take(max).collect();
+    out.trim_end().to_string()
+}
+
+/// A new list entry for a game identified from its XBE, with names suggested from its title.
+pub fn suggest_entry(section: &str, title_id: &str, region: &str, version: &str, title: &str) -> GameData {
+    let title = title.trim();
+    let letter = match title.chars().find(|c| c.is_ascii_alphanumeric()) {
+        Some(c) if c.is_ascii_alphabetic() => c.to_ascii_uppercase().to_string(),
+        _ => "#".into(),
+    };
+    GameData {
+        section: section.to_string(),
+        title_id: title_id.to_string(),
+        title_name: title.to_string(),
+        version: version.to_string(),
+        region: region.to_string(),
+        letter,
+        xbe_title: to_fatx(title, MAX_XBE_TITLE),
+        folder_name: to_fatx(title, MAX_FOLDER_NAME),
+        iso_name: to_fatx(title, MAX_ISO_NAME),
+        process: "Y".into(),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod suggest_tests {
+    use super::*;
+
+    #[test]
+    fn suggested_names_are_valid() {
+        let g = suggest_entry(
+            "Main",
+            "4D530064",
+            "USA",
+            "00000001",
+            "Halo 2: Multiplayer Map Pack — Special Edition Deluxe",
+        );
+        assert!(g.is_valid(), "{g:?}");
+        assert_eq!(g.letter, "H");
+        assert!(g.folder_name.starts_with("Halo 2- Multiplayer"), "{}", g.folder_name);
+        assert!(g.iso_name.chars().count() <= MAX_ISO_NAME);
+        assert_eq!(suggest_entry("Main", "", "", "", "007: Nightfire").letter, "#");
+    }
+}

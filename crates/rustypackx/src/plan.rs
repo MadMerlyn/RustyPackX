@@ -7,7 +7,8 @@ use std::sync::mpsc::{Receiver, channel};
 
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
-use rustypackx_core::preflight::{self, PlanItem, PlanStatus};
+use rustypackx_core::preflight::{self, PlanItem, PlanStatus, XbeIdentity};
+use rustypackx_core::repacker::output_names;
 use rustypackx_core::{Config, GameData, format_bytes};
 
 use crate::app::ACCENT;
@@ -24,6 +25,8 @@ pub enum PlanAction {
     Process(Vec<PathBuf>),
     /// Tick these database entries for processing.
     Tick(Vec<usize>),
+    /// Open the "Add to list" form for this image.
+    AddGame(XbeIdentity, PathBuf),
 }
 
 pub struct PlanCheck {
@@ -33,29 +36,78 @@ pub struct PlanCheck {
     result: Option<Result<Vec<PlanItem>, String>>,
     output_root: PathBuf,
     input_root: PathBuf,
+    config: Config,
+    /// Checking dropped files rather than the Input folder.
+    dropped: bool,
 }
 
 impl PlanCheck {
-    pub fn start(games: Vec<GameData>, config: Config, section: Option<String>, ctx: egui::Context) -> Self {
+    /// Checks the Input folder, or `files` when given (dropped on the window).
+    pub fn start(
+        games: Vec<GameData>,
+        config: Config,
+        section: Option<String>,
+        files: Option<Vec<PathBuf>>,
+        ctx: egui::Context,
+    ) -> Self {
         let (tx, events) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let thread_cancel = cancel.clone();
-        let (output_root, input_root) = (PathBuf::from(&config.output_path), PathBuf::from(&config.input_path));
+        let (output_root, mut input_root) = (PathBuf::from(&config.output_path), PathBuf::from(&config.input_path));
+        let dropped = files.is_some();
+        if let Some(first) = files.as_ref().and_then(|f| f.first()) {
+            input_root = first.parent().map(PathBuf::from).unwrap_or_default();
+        }
+        let thread_config = config.clone();
         std::thread::spawn(move || {
+            let config = thread_config;
             let progress_ctx = ctx.clone();
             let progress_tx = tx.clone();
             let mut progress = move |done, total| {
                 let _ = progress_tx.send(Event::Progress(done, total));
                 progress_ctx.request_repaint();
             };
-            let mut result = preflight::plan(&games, &config, section.as_deref(), &mut progress, &thread_cancel);
+            let mut result = match &files {
+                Some(files) => {
+                    preflight::plan_files(files, &games, &config, section.as_deref(), &mut progress, &thread_cancel)
+                }
+                None => preflight::plan(&games, &config, section.as_deref(), &mut progress, &thread_cancel),
+            };
             if let Ok(items) = &mut result {
                 items.sort_by_key(|i| status_rank(&i.status));
             }
             let _ = tx.send(Event::Done(result));
             ctx.request_repaint();
         });
-        Self { events, cancel, progress: (0, 0), result: None, output_root, input_root }
+        Self { events, cancel, progress: (0, 0), result: None, output_root, input_root, config, dropped }
+    }
+
+    /// Games (by list index) the check found, with their files, for the grid's "found" marks.
+    pub fn found(&self) -> Vec<(usize, PathBuf)> {
+        match &self.result {
+            Some(Ok(items)) => items.iter().filter_map(|i| Some((i.game?, i.input.clone()))).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// A game was added to the list for `identity`: every file with that XBE now matches it.
+    pub fn assign(&mut self, identity: &XbeIdentity, index: usize, games: &[GameData]) {
+        let Some(Ok(items)) = &mut self.result else { return };
+        let Some(game) = games.get(index) else { return };
+        for item in items.iter_mut().filter(|i| i.status == PlanStatus::NotInList && i.xbe.as_ref() == Some(identity)) {
+            item.game = Some(index);
+            match output_names(game, &self.config) {
+                Ok(names) => {
+                    item.output = Some(names.image_path(&self.config));
+                    item.status = if game.is_process() { PlanStatus::Ready } else { PlanStatus::Skipped };
+                    if names.folder.exists() {
+                        item.note = Some("Replaces the existing output folder.".into());
+                    }
+                }
+                Err(e) => item.status = PlanStatus::Problem(e),
+            }
+        }
+        items.sort_by_key(|i| status_rank(&i.status));
     }
 
     pub fn checking(&self) -> bool {
@@ -71,7 +123,8 @@ impl PlanCheck {
         }
     }
 
-    pub fn ui(&mut self, ctx: &egui::Context, games: &[GameData]) -> PlanAction {
+    /// `busy`: a run is going, so Process queues instead of starting.
+    pub fn ui(&mut self, ctx: &egui::Context, games: &[GameData], busy: bool) -> PlanAction {
         self.pump();
         let mut action = PlanAction::None;
         let screen = ctx.content_rect();
@@ -80,7 +133,7 @@ impl PlanCheck {
             ui.set_width(size.x);
             match &self.result {
                 None => {
-                    ui.heading("Checking input folder");
+                    ui.heading(if self.dropped { "Checking dropped files" } else { "Checking input folder" });
                     ui.add_space(6.0);
                     let (done, total) = self.progress;
                     let text = if total == 0 {
@@ -109,7 +162,7 @@ impl PlanCheck {
                 }
                 Some(Ok(items)) => {
                     ui.set_height(size.y);
-                    action = self.results_ui(ui, items, games);
+                    action = self.results_ui(ui, items, games, busy);
                 }
             }
         });
@@ -132,7 +185,7 @@ impl PlanCheck {
         action
     }
 
-    fn results_ui(&self, ui: &mut egui::Ui, items: &[PlanItem], games: &[GameData]) -> PlanAction {
+    fn results_ui(&self, ui: &mut egui::Ui, items: &[PlanItem], games: &[GameData], busy: bool) -> PlanAction {
         let mut action = PlanAction::None;
         let count = |f: &dyn Fn(&PlanStatus) -> bool| items.iter().filter(|i| f(&i.status)).count();
         let ready: Vec<&PlanItem> =
@@ -144,7 +197,11 @@ impl PlanCheck {
         ui.heading(if items.is_empty() { "Nothing to process" } else { "Ready to process" });
         ui.add_space(4.0);
         if items.is_empty() {
-            ui.label(format!("No images or archives were found in '{}'.", self.input_root.display()));
+            if self.dropped {
+                ui.label("None of the dropped files are images or archives.");
+            } else {
+                ui.label(format!("No images or archives were found in '{}'.", self.input_root.display()));
+            }
             ui.label("Supported: .iso, .cci, .zip, .rar, .7z. Turn on 'Traverse Input Subdirs' to look in subfolders.");
         } else {
             ui.horizontal_wrapped(|ui| {
@@ -231,6 +288,17 @@ impl PlanCheck {
                             if let Some(game) = item.game.and_then(|g| games.get(g)) {
                                 ui.label(format!("{} ({})", game.title_name, game.region))
                                     .on_hover_text(format!("Title ID {} · Version {}", game.title_id, game.version));
+                            } else if let (PlanStatus::NotInList, Some(xbe)) = (&item.status, &item.xbe) {
+                                if ui
+                                    .small_button("➕ Add to list")
+                                    .on_hover_text(format!(
+                                        "{} · Title ID {} · {} · Version {}",
+                                        xbe.title, xbe.title_id, xbe.region, xbe.version
+                                    ))
+                                    .clicked()
+                                {
+                                    action = PlanAction::AddGame(xbe.clone(), item.input.clone());
+                                }
                             } else {
                                 ui.weak("—");
                             }
@@ -249,7 +317,8 @@ impl PlanCheck {
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            let label = format!("Process {} file{}", ready.len(), if ready.len() == 1 { "" } else { "s" });
+            let files = format!("{} file{}", ready.len(), if ready.len() == 1 { "" } else { "s" });
+            let label = if busy { format!("Queue {files}") } else { format!("Process {files}") };
             let button = egui::Button::new(RichText::new(label).strong()).fill(ACCENT);
             if ui.add_enabled(!ready.is_empty(), button).clicked() {
                 action = PlanAction::Process(ready.iter().map(|i| i.input.clone()).collect());

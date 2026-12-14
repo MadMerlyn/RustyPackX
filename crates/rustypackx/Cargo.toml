@@ -7,7 +7,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-eframe = "0.38.0"
+eframe = { version = "0.38.0", features = ["persistence"] }
 egui_extras = "0.38.0"
 image = { version = "0.25.10", default-features = false, features = ["ico", "jpeg", "png"] }
 rfd = "0.18.0"

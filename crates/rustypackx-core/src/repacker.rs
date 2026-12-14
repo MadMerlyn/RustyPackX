@@ -32,6 +32,8 @@ pub struct Repacker<'r, 'a> {
     cancel: &'r AtomicBool,
     section: Option<String>,
     save: SaveTarget,
+    /// Called as each file finishes.
+    on_outcome: Option<&'r mut dyn FnMut(&FileOutcome)>,
     /// What happened to the file being processed, for its [`FileOutcome`].
     last_fail: Option<(LogLevel, String)>,
     last_game: Option<usize>,
@@ -70,7 +72,13 @@ impl<'r, 'a> Repacker<'r, 'a> {
         save: SaveTarget,
     ) -> Self {
         let section = section.filter(|s| !crate::is_all_sections(s)).map(str::to_string);
-        Self { reporter, cancel, section, save, last_fail: None, last_game: None, last_folder: None }
+        Self { reporter, cancel, section, save, on_outcome: None, last_fail: None, last_game: None, last_folder: None }
+    }
+
+    /// Calls `f` with each file's outcome as soon as it is known.
+    pub fn on_outcome(mut self, f: &'r mut dyn FnMut(&FileOutcome)) -> Self {
+        self.on_outcome = Some(f);
+        self
     }
 
     fn cancelled(&self) -> bool {
@@ -86,15 +94,20 @@ impl<'r, 'a> Repacker<'r, 'a> {
 
     /// Processes every image / archive in the input folder.
     pub fn run(&mut self, games: &mut [GameData], config: &Config) -> Vec<FileOutcome> {
+        if let Err(message) = validate_paths(config, true) {
+            self.reporter.log(LogLevel::Error, message);
+            return Vec::new();
+        }
         let files = find_inputs(Path::new(&config.input_path), config.recurse_input);
         self.run_files(&files, games, config)
     }
 
-    /// Processes the given input files (from [`find_inputs`] or a pre-flight plan).
+    /// Processes the given input files (from [`find_inputs`], a pre-flight plan or dropped files).
+    /// The input folder setting is not needed.
     pub fn run_files(&mut self, files: &[PathBuf], games: &mut [GameData], config: &Config) -> Vec<FileOutcome> {
         let start = Instant::now();
         let mut outcomes = Vec::new();
-        if let Err(message) = validate_paths(config) {
+        if let Err(message) = validate_paths(config, false) {
             self.reporter.log(LogLevel::Error, message);
             return outcomes;
         }
@@ -119,7 +132,15 @@ impl<'r, 'a> Repacker<'r, 'a> {
             self.reporter
                 .set_overall(i as f32 / files.len() as f32, format!("Processing {} of {}", i + 1, files.len()));
             (self.last_fail, self.last_game, self.last_folder) = (None, None, None);
-            let processed = self.process_file(file, games, config, missing_crcs == 0);
+            let processed = if inside(file, Path::new(&config.output_path)) {
+                let _: Step<()> = self.fail(
+                    LogLevel::Error,
+                    format!("Skipping '{}' as it is inside the Output folder.", file_name(file)),
+                );
+                None
+            } else {
+                self.process_file(file, games, config, missing_crcs == 0)
+            };
             base += sizes[i];
             let mut outcome = FileOutcome {
                 input: file.clone(),
@@ -142,6 +163,9 @@ impl<'r, 'a> Repacker<'r, 'a> {
                 (None, None) => {
                     (outcome.level, outcome.message) = (LogLevel::Error, "Failed, see the log for details.".into())
                 }
+            }
+            if let Some(f) = self.on_outcome.as_mut() {
+                f(&outcome);
             }
             outcomes.push(outcome);
             if let Some(index) = processed {
@@ -540,8 +564,30 @@ fn same_path(a: &str, b: &str) -> bool {
         && a.trim_end_matches(['/', '\\']).eq_ignore_ascii_case(b.trim_end_matches(['/', '\\']))
 }
 
-pub(crate) fn validate_paths(config: &Config) -> Result<(), &'static str> {
-    if config.input_path.is_empty() || !Path::new(&config.input_path).is_dir() {
+/// True when `path` is inside `folder` (case-insensitive, as on Windows).
+pub fn inside(path: &Path, folder: &Path) -> bool {
+    if folder.as_os_str().is_empty() {
+        return false;
+    }
+    let normal = |p: &Path| {
+        let p = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        p.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_lowercase()
+    };
+    let (path, folder) = (normal(path), normal(folder));
+    path.starts_with(&format!("{folder}/"))
+}
+
+/// True for the file types Process accepts.
+pub fn is_accepted(path: &Path) -> bool {
+    ACCEPTED.contains(&extension_lower(path).as_str())
+}
+
+/// Checks the configured folders. With `need_input` false, an empty Input folder is allowed
+/// (for runs on explicit files).
+pub fn validate_paths(config: &Config, need_input: bool) -> Result<(), &'static str> {
+    if (need_input || !config.input_path.is_empty())
+        && (config.input_path.is_empty() || !Path::new(&config.input_path).is_dir())
+    {
         return Err("Input path is invalid.");
     }
     if config.output_path.is_empty() || !Path::new(&config.output_path).is_dir() {

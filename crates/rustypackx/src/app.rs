@@ -1,20 +1,32 @@
 //! The main window: game list, filters and configuration.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
-use rustypackx_core::repacker::output_names;
+use rustypackx_core::repacker::{FileOutcome, find_inputs, is_accepted, output_names};
 use rustypackx_core::{
-    ALL_SECTIONS, CompressOption, Config, GameData, GroupingOption, ScrubOption, gamedata, is_all_sections,
+    ALL_SECTIONS, CompressOption, Config, GameData, GroupingOption, LogLevel, ScrubOption, gamedata, is_all_sections,
 };
 
+use crate::addgame::{AddAction, AddGame};
 use crate::cracktro::Cracktro;
+use crate::folders::{Folders, Slot};
+use crate::history::{Change, History};
 use crate::jobs::{Job, JobAction, JobKind};
 use crate::matrix::CodeRain;
 use crate::plan::{PlanAction, PlanCheck};
+use crate::search::{Query, RowState, highlight_job};
 use crate::taskbar::{Taskbar, TaskbarState};
+
+/// Finished runs kept in the panel's run picker.
+const MAX_RUNS: usize = 6;
+/// How often the "already in the output" marks may be refreshed while the list changes.
+const DONE_REFRESH: Duration = Duration::from_secs(2);
+const AMBER: Color32 = Color32::from_rgb(255, 180, 0);
 
 pub const ACCENT: Color32 = Color32::from_rgb(0x00, 0x73, 0x00);
 const SPLASH: &[u8] = include_bytes!("../assets/teamresurgent.jpg");
@@ -49,6 +61,20 @@ enum SortColumn {
 }
 
 impl SortColumn {
+    const ALL: [Self; 11] = [
+        Self::Process,
+        Self::TitleId,
+        Self::Version,
+        Self::Region,
+        Self::TitleName,
+        Self::Letter,
+        Self::XbeTitle,
+        Self::FolderName,
+        Self::IsoName,
+        Self::IsoChecksum,
+        Self::Info,
+    ];
+
     fn key(self, g: &GameData) -> String {
         match self {
             Self::Process => g.process.to_lowercase(),
@@ -64,173 +90,6 @@ impl SortColumn {
             Self::Info => g.info.to_lowercase(),
         }
     }
-}
-
-/// Which column a `key:value` search term looks in.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Field {
-    TitleId,
-    TitleName,
-    Region,
-    Version,
-    Letter,
-    XbeTitle,
-    FolderName,
-    IsoName,
-    IsoChecksum,
-    Section,
-    Info,
-}
-
-impl Field {
-    const ALL: [Self; 11] = [
-        Self::TitleId,
-        Self::TitleName,
-        Self::Region,
-        Self::Version,
-        Self::Letter,
-        Self::XbeTitle,
-        Self::FolderName,
-        Self::IsoName,
-        Self::IsoChecksum,
-        Self::Section,
-        Self::Info,
-    ];
-
-    fn from_key(key: &str) -> Option<Self> {
-        Some(match key {
-            "id" | "titleid" | "tid" => Self::TitleId,
-            "title" | "name" => Self::TitleName,
-            "region" | "reg" => Self::Region,
-            "version" | "ver" => Self::Version,
-            "letter" => Self::Letter,
-            "xbe" => Self::XbeTitle,
-            "folder" => Self::FolderName,
-            "iso" => Self::IsoName,
-            "crc" | "checksum" => Self::IsoChecksum,
-            "list" | "section" => Self::Section,
-            "info" => Self::Info,
-            _ => return None,
-        })
-    }
-
-    fn get(self, g: &GameData) -> &str {
-        match self {
-            Self::TitleId => &g.title_id,
-            Self::TitleName => &g.title_name,
-            Self::Region => &g.region,
-            Self::Version => &g.version,
-            Self::Letter => &g.letter,
-            Self::XbeTitle => &g.xbe_title,
-            Self::FolderName => &g.folder_name,
-            Self::IsoName => &g.iso_name,
-            Self::IsoChecksum => &g.iso_checksum,
-            Self::Section => &g.section,
-            Self::Info => &g.info,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Flag {
-    Ticked,
-    Unticked,
-    Invalid,
-    Selected,
-}
-
-/// A parsed search: every term must match. `key:value` limits a term to one column,
-/// `is:ticked` / `is:unticked` / `is:invalid` / `is:selected` filter by state.
-#[derive(Default)]
-struct Query {
-    terms: Vec<(Option<Field>, String)>,
-    flags: Vec<Flag>,
-}
-
-impl Query {
-    fn parse(text: &str) -> Self {
-        let mut query = Self::default();
-        for token in text.split_whitespace() {
-            let lower = token.to_lowercase();
-            if let Some((key, value)) = lower.split_once(':') {
-                if key == "is" {
-                    match value {
-                        "ticked" | "process" => query.flags.push(Flag::Ticked),
-                        "unticked" => query.flags.push(Flag::Unticked),
-                        "invalid" => query.flags.push(Flag::Invalid),
-                        "selected" => query.flags.push(Flag::Selected),
-                        _ => {}
-                    }
-                    continue;
-                }
-                if let Some(field) = Field::from_key(key) {
-                    if !value.is_empty() {
-                        query.terms.push((Some(field), value.to_string()));
-                    }
-                    continue;
-                }
-            }
-            query.terms.push((None, lower));
-        }
-        query
-    }
-
-    fn matches(&self, g: &GameData, selected: bool) -> bool {
-        let flags = self.flags.iter().all(|f| match f {
-            Flag::Ticked => g.is_process(),
-            Flag::Unticked => !g.is_process(),
-            Flag::Invalid => !g.is_valid(),
-            Flag::Selected => selected,
-        });
-        flags
-            && self.terms.iter().all(|(field, term)| match field {
-                Some(f) => f.get(g).to_lowercase().contains(term.as_str()),
-                None => Field::ALL.iter().any(|f| f.get(g).to_lowercase().contains(term.as_str())),
-            })
-    }
-
-    /// Lower-case words to highlight in the grid.
-    fn highlights(&self) -> Vec<String> {
-        self.terms.iter().map(|(_, t)| t.clone()).collect()
-    }
-}
-
-/// Lays out `text` with every occurrence of `terms` highlighted.
-fn highlight_job(
-    text: &str,
-    terms: &[String],
-    font: egui::FontId,
-    color: Color32,
-    mark: Color32,
-) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
-    let plain = egui::TextFormat { font_id: font.clone(), color, ..Default::default() };
-    let lower = text.to_lowercase();
-    // Byte offsets only line up when lower-casing keeps the length.
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    if lower.len() == text.len() {
-        for term in terms.iter().filter(|t| !t.is_empty()) {
-            let mut from = 0;
-            while let Some(at) = lower[from..].find(term.as_str()) {
-                let start = from + at;
-                ranges.push((start, start + term.len()));
-                from = start + term.len();
-            }
-        }
-    }
-    ranges.sort();
-    let mut at = 0;
-    for (start, end) in ranges {
-        let start = start.max(at);
-        if start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
-            continue;
-        }
-        job.append(&text[at..start], 0.0, plain.clone());
-        job.append(&text[start..end], 0.0, egui::TextFormat { background: mark, ..plain.clone() });
-        at = end;
-    }
-    job.append(&text[at..], 0.0, plain);
-    job
 }
 
 /// Opens a folder in the system file manager.
@@ -260,8 +119,24 @@ struct Message {
     text: String,
 }
 
+/// A run waiting for the current one to finish.
+struct Queued {
+    kind: JobKind,
+    files: Option<Vec<PathBuf>>,
+}
+
+/// Same game identity (title ID, region, version).
+fn same_game(a: &GameData, b: &GameData) -> bool {
+    a.title_id == b.title_id && a.region == b.region && a.version == b.version
+}
+
 pub struct RustyApp {
     games: Vec<GameData>,
+    /// The list as it is in RepackList.json.
+    saved: Vec<GameData>,
+    dirty: bool,
+    dirty_revision: u64,
+    history: History,
     load_error: Option<String>,
     sections: Vec<String>,
     config: Config,
@@ -271,8 +146,26 @@ pub struct RustyApp {
     sort: Option<(SortColumn, bool)>,
     selected: HashSet<usize>,
     anchor: Option<usize>,
-    job: Option<Job>,
+    /// The current run and recent finished ones.
+    runs: Vec<Job>,
+    /// Which run the panel shows.
+    run_view: usize,
+    runs_expanded: bool,
+    queue: VecDeque<Queued>,
     plan: Option<PlanCheck>,
+    add_game: Option<AddGame>,
+    folders: Folders,
+    /// Games the last check found in the input, with their files.
+    found: HashMap<usize, PathBuf>,
+    /// Games whose output folder exists.
+    done: HashSet<usize>,
+    done_check: Option<Receiver<HashSet<usize>>>,
+    /// Output settings the `done` marks were worked out for, and when.
+    done_basis: Option<(String, GroupingOption, bool, u64, Instant)>,
+    exit_prompt: bool,
+    exit_when_idle: bool,
+    allow_close: bool,
+    shown_dirty_title: Option<bool>,
     taskbar: Taskbar,
     message: Option<Message>,
     about: Option<Cracktro>,
@@ -305,6 +198,11 @@ impl RustyApp {
             config.section = ALL_SECTIONS.to_string();
         }
 
+        let sort = cc.storage.and_then(|s| s.get_string("sort")).and_then(|text| {
+            let (column, ascending) = text.split_once(':')?;
+            Some((*SortColumn::ALL.get(column.parse::<usize>().ok()?)?, ascending == "1"))
+        });
+
         let splash = image::load_from_memory(SPLASH).ok().map(|img| {
             let rgba = img.to_rgba8();
             let size = [rgba.width() as usize, rgba.height() as usize];
@@ -319,18 +217,35 @@ impl RustyApp {
         });
 
         Self {
+            saved: games.clone(),
             games,
+            dirty: false,
+            dirty_revision: 0,
+            history: History::default(),
             load_error,
             sections,
             saved_config: config.clone(),
             config,
             search: String::new(),
             show_invalid: false,
-            sort: None,
+            sort,
             selected: HashSet::new(),
             anchor: None,
-            job: None,
+            runs: Vec::new(),
+            run_view: 0,
+            runs_expanded: true,
+            queue: VecDeque::new(),
             plan: None,
+            add_game: None,
+            folders: Folders::load(cc.storage),
+            found: HashMap::new(),
+            done: HashSet::new(),
+            done_check: None,
+            done_basis: None,
+            exit_prompt: false,
+            exit_when_idle: false,
+            allow_close: false,
+            shown_dirty_title: None,
             taskbar: Taskbar::new(cc),
             message: None,
             about: None,
@@ -351,7 +266,7 @@ impl RustyApp {
                 let game = &self.games[i];
                 game.in_section(section.as_deref())
                     && !(self.show_invalid && game.is_valid())
-                    && query.matches(game, self.selected.contains(&i))
+                    && query.matches(game, self.row_state(i))
             })
             .collect();
         if let Some((column, ascending)) = self.sort {
@@ -374,14 +289,262 @@ impl RustyApp {
         }
     }
 
-    fn start_job(&mut self, kind: JobKind, files: Option<Vec<std::path::PathBuf>>, ctx: &egui::Context) {
-        self.job =
-            Some(Job::start(kind, self.games.clone(), self.config.clone(), self.section_filter(), files, ctx.clone()));
+    fn row_state(&self, i: usize) -> RowState {
+        RowState {
+            selected: self.selected.contains(&i),
+            found: self.found.contains_key(&i),
+            done: self.done.contains(&i),
+        }
     }
 
-    /// Process starts with the pre-flight check.
-    fn start_process(&mut self, ctx: &egui::Context) {
-        self.plan = Some(PlanCheck::start(self.games.clone(), self.config.clone(), self.section_filter(), ctx.clone()));
+    fn busy(&self) -> bool {
+        self.runs.iter().any(Job::running)
+    }
+
+    /// Starts a run now, or after the current one.
+    fn enqueue(&mut self, kind: JobKind, files: Option<Vec<PathBuf>>, ctx: &egui::Context) {
+        if self.busy() {
+            self.queue.push_back(Queued { kind, files });
+        } else {
+            self.start_job(kind, files, ctx);
+        }
+    }
+
+    fn start_job(&mut self, kind: JobKind, files: Option<Vec<PathBuf>>, ctx: &egui::Context) {
+        self.folders.remember(&self.config);
+        // Drop the oldest finished runs.
+        while self.runs.len() >= MAX_RUNS {
+            match self.runs.iter().position(|j| !j.running()) {
+                Some(i) => {
+                    self.runs.remove(i);
+                }
+                None => break,
+            }
+        }
+        self.runs.push(Job::start(
+            kind,
+            self.games.clone(),
+            self.config.clone(),
+            self.section_filter(),
+            files,
+            ctx.clone(),
+        ));
+        self.run_view = self.runs.len() - 1;
+    }
+
+    /// Process starts with the pre-flight check, of the Input folder or of `files`.
+    fn start_process(&mut self, files: Option<Vec<PathBuf>>, ctx: &egui::Context) {
+        self.plan =
+            Some(PlanCheck::start(self.games.clone(), self.config.clone(), self.section_filter(), files, ctx.clone()));
+    }
+
+    /// Changes rows through `f`, recording one undo step for everything that changed.
+    fn change_rows(&mut self, indices: impl IntoIterator<Item = usize>, mut f: impl FnMut(&mut GameData)) {
+        let mut changes = Vec::new();
+        for i in indices {
+            let Some(game) = self.games.get_mut(i) else { continue };
+            let before = game.clone();
+            f(game);
+            if *game != before {
+                changes.push(Change::Row(i, before));
+            }
+        }
+        self.history.record(changes);
+    }
+
+    fn save_list(&mut self) -> bool {
+        match gamedata::save(&self.games) {
+            Ok(()) => {
+                self.saved = self.games.clone();
+                self.dirty = false;
+                self.history.touch();
+                true
+            }
+            Err(e) => {
+                self.message("Save List", format!("Unable to save RepackList.json: {e}"));
+                false
+            }
+        }
+    }
+
+    fn undo(&mut self) {
+        self.history.undo(&mut self.games);
+        self.selected.retain(|&i| i < self.games.len());
+    }
+
+    fn redo(&mut self) {
+        self.history.redo(&mut self.games);
+    }
+
+    /// A game finished processing: untick it, and record that in RepackList.json without
+    /// writing any unsaved edits.
+    fn apply_outcome(&mut self, outcome: &FileOutcome) {
+        let (LogLevel::Completed, Some(i)) = (outcome.level, outcome.game) else { return };
+        if let Some(game) = self.games.get_mut(i) {
+            game.set_process(false);
+        }
+        if let (Some(saved), Some(game)) = (self.saved.get_mut(i), self.games.get(i))
+            && same_game(saved, game)
+        {
+            saved.set_process(false);
+            if let Err(e) = gamedata::save(&self.saved) {
+                self.message("Process", format!("Unable to update RepackList.json: {e}"));
+            }
+        }
+        self.done.insert(i);
+        self.history.touch();
+    }
+
+    /// Scan Output's result: take its tick changes as one undoable step.
+    fn apply_scan(&mut self, updated: Vec<GameData>) {
+        let changes: Vec<(usize, String)> = updated
+            .into_iter()
+            .enumerate()
+            .filter(|(i, new)| self.games.get(*i).is_some_and(|g| same_game(g, new) && g.process != new.process))
+            .map(|(i, new)| (i, new.process))
+            .collect();
+        let mut values = changes.iter().map(|(_, p)| p.clone());
+        self.change_rows(changes.iter().map(|(i, _)| *i).collect::<Vec<_>>(), |g| {
+            if let Some(p) = values.next() {
+                g.process = p;
+            }
+        });
+    }
+
+    /// Takes in run progress and results, starts queued runs. Every frame.
+    fn update_runs(&mut self, ctx: &egui::Context) {
+        let mut finished = false;
+        let mut outcomes = Vec::new();
+        let mut scans = Vec::new();
+        for job in &mut self.runs {
+            job.pump();
+            outcomes.extend(job.take_new_outcomes());
+            if let Some(updated) = job.take_result() {
+                scans.push(updated);
+            }
+            finished |= job.take_finished();
+        }
+        for outcome in &outcomes {
+            self.apply_outcome(outcome);
+        }
+        for updated in scans {
+            self.apply_scan(updated);
+        }
+        if finished {
+            self.done_basis = None;
+            if !ctx.input(|i| i.focused) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
+            }
+        }
+        if !self.busy()
+            && !self.exit_when_idle
+            && let Some(next) = self.queue.pop_front()
+        {
+            self.start_job(next.kind, next.files, ctx);
+        }
+
+        let state = match (self.runs.iter().find(|j| j.running()), self.runs.get(self.run_view), &self.plan) {
+            (Some(job), _, _) => job.taskbar_state(),
+            (None, Some(job), _) => job.taskbar_state(),
+            (None, None, Some(plan)) if plan.checking() => TaskbarState::Busy,
+            _ => TaskbarState::None,
+        };
+        self.taskbar.set(state);
+    }
+
+    /// Refreshes which games already have an output folder, in the background.
+    fn update_done(&mut self) {
+        if let Some(rx) = &self.done_check
+            && let Ok(done) = rx.try_recv()
+        {
+            self.done = done;
+            self.done_check = None;
+        }
+        let c = &self.config;
+        let stale = match &self.done_basis {
+            None => true,
+            Some((out, grouping, upper, revision, at)) => {
+                *out != c.output_path
+                    || *grouping != c.grouping_option
+                    || *upper != c.uppercase
+                    || (*revision != self.history.revision && at.elapsed() > DONE_REFRESH)
+            }
+        };
+        if !stale || self.done_check.is_some() {
+            return;
+        }
+        self.done_basis =
+            Some((c.output_path.clone(), c.grouping_option, c.uppercase, self.history.revision, Instant::now()));
+        if c.output_path.is_empty() {
+            self.done.clear();
+            return;
+        }
+        let (games, config) = (self.games.clone(), self.config.clone());
+        let (tx, rx) = channel();
+        self.done_check = Some(rx);
+        std::thread::spawn(move || {
+            let done = games
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| output_names(g, &config).is_ok_and(|n| n.folder.is_dir()))
+                .map(|(i, _)| i)
+                .collect();
+            let _ = tx.send(done);
+        });
+    }
+
+    /// Folders and files dropped on the window.
+    fn handle_drops(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect()
+        });
+        if dropped.is_empty() || self.plan.is_some() || self.add_game.is_some() {
+            return;
+        }
+        if let [folder] = dropped.as_slice()
+            && folder.is_dir()
+        {
+            self.config.input_path = folder.display().to_string();
+            return;
+        }
+        let mut files = Vec::new();
+        for path in dropped {
+            if path.is_dir() {
+                files.extend(find_inputs(&path, self.config.recurse_input));
+            } else if is_accepted(&path) {
+                files.push(path);
+            }
+        }
+        if files.is_empty() {
+            self.message("Drop", "None of the dropped files are images (.iso, .cci) or archives (.zip, .rar, .7z).");
+        } else {
+            self.start_process(Some(files), ctx);
+        }
+    }
+
+    fn drop_overlay(&self, ctx: &egui::Context) {
+        let hovering = ctx.input(|i| i.raw.hovered_files.len());
+        if hovering == 0 {
+            return;
+        }
+        let screen = ctx.content_rect();
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop-overlay")));
+        painter.rect_filled(screen, 0.0, Color32::from_black_alpha(170));
+        painter.rect_stroke(screen.shrink(12.0), 12.0, egui::Stroke::new(3.0, ACCENT), egui::StrokeKind::Inside);
+        let text = if hovering == 1 {
+            "Drop a folder to make it the Input folder,\nor an image / archive to check it for processing"
+        } else {
+            "Drop to check these files for processing"
+        };
+        painter.text(
+            screen.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            egui::FontId::proportional(24.0),
+            Color32::WHITE,
+        );
     }
 
     fn apply_row_action(&mut self, action: RowAction, rows: &[usize], ctx: &egui::Context) {
@@ -390,10 +553,10 @@ impl RustyApp {
             targets = self.anchor.into_iter().collect();
         }
         match action {
-            RowAction::Tick(on) => targets.iter().for_each(|&i| self.games[i].set_process(on)),
-            RowAction::InvertTick => targets.iter().for_each(|&i| {
-                let on = !self.games[i].is_process();
-                self.games[i].set_process(on);
+            RowAction::Tick(on) => self.change_rows(targets, |g| g.set_process(on)),
+            RowAction::InvertTick => self.change_rows(targets, |g| {
+                let on = !g.is_process();
+                g.set_process(on);
             }),
             RowAction::CopyTitleIds => {
                 let ids: Vec<&str> = targets.iter().map(|&i| self.games[i].title_id.as_str()).collect();
@@ -486,22 +649,53 @@ impl RustyApp {
     }
 
     fn set_process_for_visible(&mut self, mode: &str) {
-        for i in self.visible() {
-            let game = &mut self.games[i];
+        let rows = self.visible();
+        self.change_rows(rows, |game| {
             let value = match mode {
                 "Enable" => true,
                 "Disable" => false,
                 _ => !game.is_process(),
             };
             game.set_process(value);
-        }
+        });
     }
 
     fn menu(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
+                if ui.add_enabled(self.dirty, egui::Button::new("Save List").shortcut_text("Ctrl+S")).clicked() {
+                    self.save_list();
+                    ui.close();
+                }
+                if ui.button("Export Selected...").clicked() {
+                    self.export_selected();
+                    ui.close();
+                }
+                ui.separator();
                 if ui.button("Exit").clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button("Edit", |ui| {
+                if ui.add_enabled(self.history.can_undo(), egui::Button::new("Undo").shortcut_text("Ctrl+Z")).clicked()
+                {
+                    self.undo();
+                    ui.close();
+                }
+                if ui.add_enabled(self.history.can_redo(), egui::Button::new("Redo").shortcut_text("Ctrl+Y")).clicked()
+                {
+                    self.redo();
+                    ui.close();
+                }
+                ui.separator();
+                if ui.add(egui::Button::new("Select All Shown").shortcut_text("Ctrl+A")).clicked() {
+                    let rows = self.visible();
+                    self.selected.extend(rows);
+                    ui.close();
+                }
+                if ui.add(egui::Button::new("Clear Selection").shortcut_text("Esc")).clicked() {
+                    self.selected.clear();
+                    ui.close();
                 }
             });
             ui.menu_button("Process Options", |ui| {
@@ -539,7 +733,7 @@ impl RustyApp {
             let search = search.on_hover_text(
                 "Every word must match somewhere in the row.\n\
                  Limit a word to one column with id:, title:, region:, version:, letter:, xbe:, folder:, iso:, crc:, list:, info:\n\
-                 Filter by state with is:ticked, is:unticked, is:invalid, is:selected\n\
+                 Filter by state with is:ticked, is:unticked, is:invalid, is:selected, is:found, is:done\n\
                  Ctrl+F jumps here, Esc clears it.",
             );
             if ui.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::F))) {
@@ -558,13 +752,16 @@ impl RustyApp {
                 let in_list = self.games.iter().filter(|g| g.in_section(section.as_deref())).count();
                 let ticked = self.games.iter().filter(|g| g.in_section(section.as_deref()) && g.is_process()).count();
                 let shown = self.visible().len();
-                let text = format!(
+                let mut text = format!(
                     "{} of {} shown  ·  {} selected  ·  {} ticked",
                     group_digits(shown),
                     group_digits(in_list),
                     group_digits(self.selected.len()),
                     group_digits(ticked)
                 );
+                if !self.found.is_empty() {
+                    text.push_str(&format!("  ·  {} found", group_digits(self.found.len())));
+                }
                 ui.label(RichText::new(text).weak());
             });
         });
@@ -604,6 +801,11 @@ impl RustyApp {
             ui.label(highlight_job(text, &terms, font.clone(), text_color, mark));
         };
         let selection_count = self.selected.len();
+        let focus = ui.ctx().memory(|m| m.focused());
+        let mut edits: Vec<(usize, GameData)> = Vec::new();
+        let dark = ui.visuals().dark_mode;
+        let found_color = Color32::from_rgb(80, 170, 255);
+        let done_color = if dark { Color32::from_rgb(64, 255, 64) } else { Color32::from_rgb(0, 140, 0) };
 
         let headers: [(&str, SortColumn); 11] = [
             ("Process", SortColumn::Process),
@@ -622,11 +824,13 @@ impl RustyApp {
         egui::Frame::group(ui.style()).stroke(egui::Stroke::new(2.0, ACCENT)).show(ui, |ui| {
             egui::ScrollArea::horizontal().show(ui, |ui| {
                 TableBuilder::new(ui)
+                    .id_salt("games")
                     .striped(true)
                     .resizable(true)
                     .sense(egui::Sense::click())
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                     .column(Column::exact(60.0))
+                    .column(Column::exact(34.0))
                     .column(Column::initial(75.0))
                     .column(Column::initial(75.0))
                     .column(Column::initial(65.0))
@@ -639,6 +843,13 @@ impl RustyApp {
                     .column(Column::remainder().clip(true))
                     .min_scrolled_height(0.0)
                     .header(text_height + 4.0, |mut header| {
+                        let mut headers = headers.into_iter();
+                        if let Some((label, column)) = headers.next() {
+                            header.col(|ui| self.header_button(ui, label, column));
+                        }
+                        header.col(|ui| {
+                            ui.label("").on_hover_text("● found in the input folder · ✔ already in the output folder");
+                        });
                         for (label, column) in headers {
                             header.col(|ui| self.header_button(ui, label, column));
                         }
@@ -648,6 +859,7 @@ impl RustyApp {
                             let index = rows[row.index()];
                             row.set_selected(self.selected.contains(&index));
                             let game = &mut self.games[index];
+                            let before = game.clone();
                             let edit = |ui: &mut egui::Ui, value: &mut String, color: Color32| {
                                 let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
                                     let job = highlight_job(buf.as_str(), &terms, font.clone(), color, mark);
@@ -664,6 +876,16 @@ impl RustyApp {
                                 let mut process = game.is_process();
                                 if ui.checkbox(&mut process, "").changed() {
                                     game.set_process(process);
+                                }
+                            });
+                            row.col(|ui| {
+                                if let Some(file) = self.found.get(&index) {
+                                    ui.label(RichText::new("●").color(found_color))
+                                        .on_hover_text(format!("Found in the input: {}", file.display()));
+                                }
+                                if self.done.contains(&index) {
+                                    ui.label(RichText::new("✔").color(done_color))
+                                        .on_hover_text("Already in the output folder");
                                 }
                             });
                             row.col(|ui| label(ui, &game.title_id));
@@ -703,6 +925,9 @@ impl RustyApp {
                                     label(ui, &game.info);
                                 }
                             });
+                            if *game != before {
+                                edits.push((index, before));
+                            }
                             let response = row.response();
                             if response.clicked() {
                                 clicked = Some((index, ui_modifiers(&response)));
@@ -742,6 +967,9 @@ impl RustyApp {
             });
         });
 
+        for (index, before) in edits {
+            self.history.record_edit(focus, index, before);
+        }
         // Right-clicking outside the selection selects just that row, like a file manager.
         if let Some(index) = secondary
             && !self.selected.contains(&index)
@@ -755,7 +983,7 @@ impl RustyApp {
             self.apply_row_action(action, &rows, &ctx);
         }
         // Grid shortcuts, while no text field has the keyboard.
-        if !ctx.text_edit_focused() && self.plan.is_none() && self.job.is_none() {
+        if !ctx.text_edit_focused() && self.plan.is_none() && self.add_game.is_none() && !self.exit_prompt {
             let (select_all, clear, toggle) = ctx.input_mut(|i| {
                 (
                     i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::A)),
@@ -797,21 +1025,6 @@ impl RustyApp {
                 self.anchor = Some(index);
             }
         }
-    }
-
-    fn folder_row(ui: &mut egui::Ui, label: &str, value: &mut String) {
-        ui.label(label);
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(value).desired_width(400.0));
-            if ui.button("...").clicked()
-                && let Some(folder) = rfd::FileDialog::new()
-                    .set_title(format!("Select {} Folder", label.split(' ').next().unwrap_or(label)))
-                    .pick_folder()
-            {
-                *value = folder.to_string_lossy().into_owned();
-            }
-        });
-        ui.end_row();
     }
 
     fn config_panel(&mut self, ui: &mut egui::Ui) {
@@ -864,36 +1077,51 @@ impl RustyApp {
                     ui.end_row();
                 });
                 ui.add_space(30.0);
+                let folders = &mut self.folders;
                 egui::Grid::new("folders").num_columns(2).spacing([20.0, 8.0]).min_col_width(160.0).show(ui, |ui| {
-                    Self::folder_row(ui, "Input Folder", &mut c.input_path);
-                    Self::folder_row(ui, "Output Folder", &mut c.output_path);
-                    Self::folder_row(ui, "Unpack Folder (optional)", &mut c.unpack_path);
-                    Self::folder_row(ui, "Trainer Folder (optional)", &mut c.trainer_path);
+                    for slot in Slot::ALL {
+                        folders.row(ui, slot, c);
+                    }
                 });
             });
         });
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if ui.button("Save Changes").clicked() {
-                match gamedata::save(&self.games) {
-                    Ok(()) => self.message("Save Changes", "Game data list has been saved."),
-                    Err(e) => self.message("Save Changes", format!("Unable to save game data: {e}")),
-                }
+            let save = if self.dirty {
+                egui::Button::new(RichText::new("💾 Save List").strong().color(Color32::BLACK)).fill(AMBER)
+            } else {
+                egui::Button::new("💾 Save List")
+            };
+            if ui.add_enabled(self.dirty, save).on_hover_text("Save the game list (Ctrl+S)").clicked() {
+                self.save_list();
+            }
+            if self.dirty {
+                ui.label(RichText::new("● Unsaved changes").color(AMBER));
             }
             if ui.button("Export Selected").clicked() {
                 self.export_selected();
             }
             let ctx = ui.ctx().clone();
-            if ui.button("Scan Output").clicked() {
-                self.start_job(JobKind::Scan, None, &ctx);
+            let queue_hint = if self.busy() { " (queued after the current run)" } else { "" };
+            if ui.button("Scan Output").on_hover_text(format!("Untick games already in the output{queue_hint}")).clicked() {
+                self.enqueue(JobKind::Scan, None, &ctx);
             }
-            if ui.button("Attach Update").clicked() {
-                self.start_job(JobKind::AttachUpdate, None, &ctx);
+            if ui
+                .button("Attach Update")
+                .on_hover_text(format!("Rewrite the attach files in the output{queue_hint}"))
+                .clicked()
+            {
+                self.enqueue(JobKind::AttachUpdate, None, &ctx);
             }
             let process = egui::Button::new(RichText::new("▶ Process").strong()).fill(ACCENT);
-            if ui.add(process).on_hover_text("Check the input folder, then process the ticked games (Ctrl+P)").clicked()
+            if ui
+                .add(process)
+                .on_hover_text(
+                    "Check the input folder, then process the ticked games (Ctrl+P). You can also drop files on the window.",
+                )
+                .clicked()
             {
-                self.start_process(&ctx);
+                self.start_process(None, &ctx);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(egui::Button::new(credits_text(ui))).clicked() {
@@ -903,58 +1131,84 @@ impl RustyApp {
         });
     }
 
-    fn dialogs(&mut self, ctx: &egui::Context) {
-        if self.plan.is_none()
-            && self.job.is_none()
-            && ctx
-                .input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::P)))
-        {
-            self.start_process(ctx);
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let modal = self.plan.is_some() || self.add_game.is_some() || self.exit_prompt || self.message.is_some();
+        let shortcut = |m, k| egui::KeyboardShortcut::new(m, k);
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcut(egui::Modifiers::COMMAND, egui::Key::S))) && self.dirty {
+            self.save_list();
         }
+        if modal {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcut(egui::Modifiers::COMMAND, egui::Key::P))) {
+            self.start_process(None, ctx);
+        }
+        if ctx.text_edit_focused() {
+            return;
+        }
+        let (undo, redo) = ctx.input_mut(|i| {
+            // Check Ctrl+Shift+Z first: Ctrl+Z would also match it.
+            let redo = i.consume_shortcut(&shortcut(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z))
+                || i.consume_shortcut(&shortcut(egui::Modifiers::COMMAND, egui::Key::Y));
+            let undo = i.consume_shortcut(&shortcut(egui::Modifiers::COMMAND, egui::Key::Z));
+            (undo, redo)
+        });
+        if undo {
+            self.undo();
+        }
+        if redo {
+            self.redo();
+        }
+    }
 
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        let busy = self.busy();
         if let Some(plan) = &mut self.plan {
-            match plan.ui(ctx, &self.games) {
+            let action = if self.add_game.is_some() { PlanAction::None } else { plan.ui(ctx, &self.games, busy) };
+            if !plan.checking() {
+                self.found = plan.found().into_iter().collect();
+            }
+            match action {
                 PlanAction::None => {}
                 PlanAction::Close => self.plan = None,
-                PlanAction::Tick(indices) => indices.iter().for_each(|&i| self.games[i].set_process(true)),
+                PlanAction::Tick(indices) => self.change_rows(indices, |g| g.set_process(true)),
+                PlanAction::AddGame(identity, input) => {
+                    let section = self
+                        .section_filter()
+                        .or_else(|| self.sections.iter().find(|s| !is_all_sections(s)).cloned())
+                        .unwrap_or_else(|| "Main".into());
+                    let sections = self.sections.iter().filter(|s| !is_all_sections(s)).cloned().collect();
+                    self.add_game = Some(AddGame::new(identity, &section, sections, input));
+                }
                 PlanAction::Process(files) => {
                     self.plan = None;
-                    self.start_job(JobKind::Process, Some(files), ctx);
+                    self.enqueue(JobKind::Process, Some(files), ctx);
                 }
             }
         }
 
-        if let Some(job) = &mut self.job {
-            if job.take_finished() && !ctx.input(|i| i.focused) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                    egui::UserAttentionType::Informational,
-                ));
-            }
-            let action = job.ui(ctx);
-            if let Some(job) = &self.job {
-                self.taskbar.set(job.taskbar_state());
-            }
-            let (games, retry) = match action {
-                JobAction::None => (None, None),
-                JobAction::Closed(games) => (Some(games), None),
-                JobAction::Retry(games, files) => (Some(games), Some(files)),
-            };
-            if let Some(games) = games {
-                if let Some(updated) = games {
-                    for (game, new) in self.games.iter_mut().zip(updated) {
-                        game.process = new.process;
+        if let Some(form) = &mut self.add_game {
+            match form.ui(ctx) {
+                AddAction::None => {}
+                AddAction::Cancel => self.add_game = None,
+                AddAction::Add(entry, identity) => {
+                    self.add_game = None;
+                    if !self.sections.iter().any(|s| s.eq_ignore_ascii_case(&entry.section)) {
+                        self.sections.push(entry.section.clone());
+                        self.sections[1..].sort();
+                    }
+                    self.games.push(*entry);
+                    let index = self.games.len() - 1;
+                    self.history.record(vec![Change::Added(index)]);
+                    if let Some(plan) = &mut self.plan {
+                        plan.assign(&identity, index, &self.games);
                     }
                 }
-                self.job = None;
-                self.taskbar.set(TaskbarState::None);
-                if let Some(files) = retry {
-                    self.start_job(JobKind::Process, Some(files), ctx);
-                }
             }
-        } else if let Some(plan) = &self.plan {
-            self.taskbar.set(if plan.checking() { TaskbarState::Busy } else { TaskbarState::None });
-        } else {
-            self.taskbar.set(TaskbarState::None);
+        }
+
+        if self.exit_prompt {
+            self.exit_dialog(ctx);
         }
 
         if let Some(message) = &self.message {
@@ -976,6 +1230,138 @@ impl RustyApp {
             && !about.ui(ctx)
         {
             self.about = None;
+        }
+    }
+
+    /// Asks before closing with unsaved list changes or a run going.
+    fn exit_dialog(&mut self, ctx: &egui::Context) {
+        let busy = self.busy();
+        let mut choice = None;
+        egui::Modal::new(egui::Id::unique("exit")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading("Exit RustyPackX?");
+            ui.add_space(6.0);
+            if self.dirty {
+                ui.label("The game list has unsaved changes.");
+            }
+            if busy {
+                ui.label("A run is in progress. It will be cancelled, and the app closes once it has stopped.");
+            }
+            if !self.queue.is_empty() {
+                ui.label(format!("{} queued run(s) will not start.", self.queue.len()));
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if self.dirty
+                    && ui.add(egui::Button::new(RichText::new("Save and Exit").strong()).fill(ACCENT)).clicked()
+                {
+                    choice = Some(true);
+                }
+                let exit = if self.dirty { "Exit without Saving" } else { "Exit" };
+                if ui.button(exit).clicked() {
+                    choice = Some(false);
+                }
+                if ui.button("Cancel").clicked() {
+                    self.exit_prompt = false;
+                }
+            });
+        });
+        let Some(save) = choice else { return };
+        self.exit_prompt = false;
+        if save && !self.save_list() {
+            return;
+        }
+        self.queue.clear();
+        self.runs.iter().for_each(Job::cancel);
+        self.exit_when_idle = true;
+    }
+
+    /// The docked run panel: picker, status, progress and (expanded) the log.
+    fn runs_panel(&mut self, ui: &mut egui::Ui) {
+        let mut close = None;
+        let mut retry = None;
+        let mut unqueue = None;
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let arrow = if self.runs_expanded { "⏷" } else { "⏶" };
+            if ui.button(arrow).on_hover_text(if self.runs_expanded { "Shrink" } else { "Show the log" }).clicked() {
+                self.runs_expanded = !self.runs_expanded;
+            }
+            if self.runs.len() > 1 {
+                let titles: Vec<String> = self
+                    .runs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, j)| {
+                        format!("{}. {}{}", i + 1, j.kind.title(), if j.running() { " (running)" } else { "" })
+                    })
+                    .collect();
+                egui::ComboBox::from_id_salt("run-picker")
+                    .selected_text(titles.get(self.run_view).cloned().unwrap_or_default())
+                    .show_ui(ui, |ui| {
+                        for (i, title) in titles.iter().enumerate() {
+                            ui.selectable_value(&mut self.run_view, i, title);
+                        }
+                    });
+            }
+            if let Some(job) = self.runs.get(self.run_view) {
+                if self.runs.len() <= 1 {
+                    ui.strong(job.kind.title());
+                }
+                if job.running() {
+                    ui.add(egui::ProgressBar::new(job.fraction()).desired_width(180.0).fill(ACCENT).show_percentage());
+                    ui.label(job.status_line());
+                } else {
+                    ui.label(RichText::new(job.status_line()).weak());
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(job) = self.runs.get(self.run_view) {
+                    match job.stop_label() {
+                        Some(label) => {
+                            if ui.add_enabled(label == "Cancel", egui::Button::new(label)).clicked() {
+                                job.cancel();
+                            }
+                        }
+                        None => {
+                            if ui.button("✖ Close").clicked() {
+                                close = Some(self.run_view);
+                            }
+                        }
+                    }
+                }
+                for (i, queued) in self.queue.iter().enumerate().rev() {
+                    let text = match &queued.files {
+                        Some(f) => format!("{} ({} files)", queued.kind.title(), f.len()),
+                        None => queued.kind.title().to_string(),
+                    };
+                    if ui.small_button(format!("{text} ✖")).on_hover_text("Queued; click to remove").clicked() {
+                        unqueue = Some(i);
+                    }
+                }
+                if !self.queue.is_empty() {
+                    ui.label(RichText::new("Up next:").weak());
+                }
+            });
+        });
+        if self.runs_expanded
+            && let Some(job) = self.runs.get_mut(self.run_view)
+        {
+            ui.separator();
+            if let JobAction::Retry(files) = job.body_ui(ui) {
+                retry = Some(files);
+            }
+        }
+        if let Some(i) = unqueue {
+            self.queue.remove(i);
+        }
+        if let Some(i) = close {
+            self.runs.remove(i);
+            self.run_view = self.runs.len().saturating_sub(1);
+        }
+        if let Some(files) = retry {
+            let ctx = ui.ctx().clone();
+            self.enqueue(JobKind::Process, Some(files), &ctx);
         }
     }
 
@@ -1079,8 +1465,53 @@ fn ui_modifiers(response: &egui::Response) -> egui::Modifiers {
 impl eframe::App for RustyApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.update_runs(&ctx);
+        self.update_done();
+        if self.history.revision != self.dirty_revision {
+            self.dirty_revision = self.history.revision;
+            self.dirty = self.games != self.saved;
+        }
+        if self.shown_dirty_title != Some(self.dirty) {
+            self.shown_dirty_title = Some(self.dirty);
+            let mark = if self.dirty { " ●" } else { "" };
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                "RustyPackX V{}{mark}",
+                rustypackx_core::VERSION
+            )));
+        }
+
+        // Closing: ask first if there is unsaved work or a run going; close once runs stop.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            if (self.dirty && !self.exit_when_idle) || self.busy() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if !self.exit_when_idle {
+                    self.exit_prompt = true;
+                }
+            } else {
+                self.allow_close = true;
+            }
+        }
+        if self.exit_when_idle && !self.busy() && !self.allow_close {
+            self.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        self.shortcuts(&ctx);
+        self.handle_drops(&ctx);
+
         egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
         egui::Panel::bottom("config").resizable(false).show(ui, |ui| self.config_panel(ui));
+        if !self.runs.is_empty() || !self.queue.is_empty() {
+            if self.runs_expanded {
+                egui::Panel::bottom("runs")
+                    .resizable(true)
+                    .default_size(300.0)
+                    .min_size(160.0)
+                    .show(ui, |ui| self.runs_panel(ui));
+            } else {
+                egui::Panel::bottom("runs-small").resizable(false).show(ui, |ui| self.runs_panel(ui));
+            }
+        }
         egui::CentralPanel::default().show(ui, |ui| {
             if let Some(error) = &self.load_error {
                 ui.colored_label(Color32::from_rgb(0xFF, 0x40, 0x40), error);
@@ -1090,39 +1521,27 @@ impl eframe::App for RustyApp {
             self.game_table(ui);
         });
         self.dialogs(&ctx);
+        self.drop_overlay(&ctx);
         self.splash(&ctx);
         self.save_config_if_changed();
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let sort = self
+            .sort
+            .and_then(|(column, ascending)| {
+                let index = SortColumn::ALL.iter().position(|&c| c == column)?;
+                Some(format!("{index}:{}", if ascending { 1 } else { 0 }))
+            })
+            .unwrap_or_default();
+        storage.set_string("sort", sort);
+        self.folders.save(storage);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn game(title: &str, region: &str, id: &str) -> GameData {
-        GameData { title_name: title.into(), region: region.into(), title_id: id.into(), ..Default::default() }
-    }
-
-    #[test]
-    fn query_matches_any_column_and_keyed_terms() {
-        let halo = game("Halo 2", "USA", "4D530064");
-        let q = Query::parse("halo region:usa");
-        assert!(q.matches(&halo, false));
-        assert!(!Query::parse("halo region:pal").matches(&halo, false));
-        assert!(Query::parse("4d53").matches(&halo, false));
-        assert!(!Query::parse("is:selected").matches(&halo, false));
-        assert!(Query::parse("is:selected").matches(&halo, true));
-        // Unknown keys are plain text.
-        assert!(!Query::parse("foo:bar").matches(&halo, false));
-    }
-
-    #[test]
-    fn highlight_splits_matches() {
-        let job = highlight_job("Halo 2 Halo", &["halo".into()], egui::FontId::default(), Color32::WHITE, Color32::RED);
-        let marked = job.sections.iter().filter(|s| s.format.background == Color32::RED).count();
-        assert_eq!(marked, 2);
-        assert_eq!(job.text, "Halo 2 Halo");
-    }
 
     #[test]
     fn digits_are_grouped() {

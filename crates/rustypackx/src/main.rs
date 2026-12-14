@@ -2,11 +2,15 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod addgame;
 mod app;
 mod cracktro;
+mod folders;
+mod history;
 mod jobs;
 mod matrix;
 mod plan;
+mod search;
 mod taskbar;
 
 use eframe::egui;
