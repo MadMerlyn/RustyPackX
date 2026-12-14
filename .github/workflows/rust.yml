@@ -1,0 +1,130 @@
+name: BuildRustyPackX
+
+# Builds the Rust port (crates/). Runs only when Rust files change so it stays independent of the .NET build.
+on:
+  push:
+    branches: [ "main", "rust-port" ]
+    tags: [ "rustypackx-v*" ]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rustfmt.toml"
+      - ".github/workflows/rust.yml"
+  pull_request:
+    branches: [ "main", "rust-port" ]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rustfmt.toml"
+      - ".github/workflows/rust.yml"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Packages the GUI (eframe/winit, rodio/ALSA) and the C/C++ sources (LZ4, UnRAR) need on Linux.
+  LINUX_DEPS: >-
+    pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+    libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+
+jobs:
+  check:
+    name: fmt, clippy, tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --locked
+
+  build:
+    name: build ${{ matrix.name }}
+    needs: check
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: win-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: .exe
+            archive: zip
+          - name: linux-x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            exe: ""
+            archive: tar.gz
+          - name: osx-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            exe: ""
+            archive: tar.gz
+          - name: osx-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            exe: ""
+            archive: tar.gz
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }} -p rustypackx -p rustypackx-shell
+      - name: Package
+        shell: bash
+        run: |
+          name="RustyPackX-${{ matrix.name }}"
+          mkdir -p "dist/$name"
+          for bin in rustypackx rustypackx-shell; do
+            cp "target/${{ matrix.target }}/release/$bin${{ matrix.exe }}" "dist/$name/"
+          done
+          cp README.md LICENSE.md "dist/$name/"
+          cd dist
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            7z a "$name.zip" "$name" > /dev/null
+          else
+            tar -czf "$name.tar.gz" "$name"
+          fi
+          ls -la
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RustyPackX-${{ matrix.name }}
+          path: dist/RustyPackX-${{ matrix.name }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  release:
+    name: release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/rustypackx-v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
