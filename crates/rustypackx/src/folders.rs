@@ -166,7 +166,7 @@ impl Folders {
                 *value = folder.display().to_string();
             }
             ui.add_enabled_ui(!recent.is_empty(), |ui| {
-                ui.menu_button("▾", |ui| {
+                ui.menu_button("⏷", |ui| {
                     for folder in &recent {
                         if ui.button(folder).clicked() {
                             *value = folder.clone();

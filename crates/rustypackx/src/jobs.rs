@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
+use rustypackx_core::inspect;
 use rustypackx_core::log::Reporter;
-use rustypackx_core::repacker::{FileOutcome, LOG_FILE, Repacker, SaveTarget, find_inputs};
+use rustypackx_core::repacker::{FileOutcome, LOG_FILE, Repacker, SaveTarget, find_inputs, input_size};
 use rustypackx_core::{
     Config, GameData, LogLevel, LogMessage, ProgressInfo, attach, format_bytes, format_elapsed, scanner,
 };
@@ -23,7 +24,12 @@ pub enum JobAction {
     None,
     /// Process these files again.
     Retry(Vec<PathBuf>),
+    /// Verify these output images.
+    Verify(Vec<PathBuf>),
 }
+
+/// Folder for the run log files (tests point it at a temp folder); default: the working folder.
+pub static LOG_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Seconds of byte samples used for the speed.
 const SPEED_WINDOW: f32 = 5.0;
@@ -33,6 +39,10 @@ pub enum JobKind {
     Process,
     Scan,
     AttachUpdate,
+    /// Read every sector of images.
+    Verify,
+    /// Work out ISO checksums for list entries.
+    FillCrc,
 }
 
 impl JobKind {
@@ -41,6 +51,8 @@ impl JobKind {
             Self::Process => "Process",
             Self::Scan => "Scan Output",
             Self::AttachUpdate => "Attach Update",
+            Self::Verify => "Verify",
+            Self::FillCrc => "Fill CRCs",
         }
     }
 
@@ -49,6 +61,8 @@ impl JobKind {
             Self::Process => LOG_FILE,
             Self::Scan => "ScanLog.txt",
             Self::AttachUpdate => "AttachUpdateLog.txt",
+            Self::Verify => "VerifyLog.txt",
+            Self::FillCrc => "CrcLog.txt",
         }
     }
 }
@@ -63,8 +77,10 @@ enum LogFilter {
 enum Event {
     Log(LogMessage),
     Progress(ProgressInfo),
-    /// One Process input finished.
+    /// One Process / Verify input finished.
     Outcome(FileOutcome),
+    /// Fill CRCs worked out a checksum for a list entry.
+    Crc(usize, String),
     /// The run ended; carries the updated list for Scan.
     Finished(Option<Vec<GameData>>),
 }
@@ -83,6 +99,7 @@ pub struct Job {
     outcomes: Vec<FileOutcome>,
     /// How many outcomes the app has taken.
     outcomes_taken: usize,
+    crcs: Vec<(usize, String)>,
     /// Recent (time, bytes done) samples for the speed and time left.
     samples: VecDeque<(Instant, u64)>,
     output_root: PathBuf,
@@ -99,6 +116,8 @@ impl Job {
         config: Config,
         section: Option<String>,
         files: Option<Vec<PathBuf>>,
+        // For Fill CRCs: the list entry of each file.
+        targets: Vec<usize>,
         ctx: egui::Context,
     ) -> Self {
         let output_root = PathBuf::from(&config.output_path);
@@ -127,7 +146,11 @@ impl Job {
                     progress_ctx.request_repaint();
                 }
             };
-            let mut reporter = Reporter::new(&mut on_log, &mut on_progress, Some(PathBuf::from(kind.log_file())));
+            let mut reporter = Reporter::new(
+                &mut on_log,
+                &mut on_progress,
+                Some(LOG_DIR.get().map_or_else(|| PathBuf::from(kind.log_file()), |d| d.join(kind.log_file()))),
+            );
             let result = match kind {
                 JobKind::Process => {
                     let files =
@@ -153,6 +176,40 @@ impl Job {
                     attach::update_attaches(&selected, &config, &mut reporter, &thread_cancel);
                     None
                 }
+                JobKind::Verify => {
+                    verify_files(&files.unwrap_or_default(), &mut reporter, &thread_cancel, &mut |o| {
+                        let _ = tx.send(Event::Outcome(o));
+                    });
+                    None
+                }
+                JobKind::FillCrc => {
+                    let files = files.unwrap_or_default();
+                    let n = files.len();
+                    for (i, (file, &game)) in files.iter().zip(&targets).enumerate() {
+                        if thread_cancel.load(Ordering::Relaxed) {
+                            reporter.log(LogLevel::Info, "Cancelled.");
+                            break;
+                        }
+                        let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                        reporter.set_overall(i as f32 / n.max(1) as f32, format!("Checksum {} of {n}", i + 1));
+                        let title = games.get(game).map(|g| g.title_name.clone()).unwrap_or_default();
+                        let result = {
+                            let mut progress = |p: f32| reporter.set_current(p, format!("Reading '{name}'..."));
+                            inspect::source_crc(file, &mut progress, &thread_cancel)
+                        };
+                        match result {
+                            Ok(crc) => {
+                                let crc = format!("{crc:08X}");
+                                reporter.log(LogLevel::Completed, format!("{title}: {crc} (from '{name}')."));
+                                let _ = tx.send(Event::Crc(game, crc));
+                            }
+                            Err(e) => reporter.log(LogLevel::Error, format!("{title}: {e}")),
+                        }
+                    }
+                    reporter.progress.progress1 = 1.0;
+                    reporter.send();
+                    None
+                }
             };
             drop(reporter);
             let _ = tx.send(Event::Finished(result));
@@ -170,6 +227,7 @@ impl Job {
             result: None,
             outcomes: Vec::new(),
             outcomes_taken: 0,
+            crcs: Vec::new(),
             samples: VecDeque::new(),
             output_root,
             finished_unseen: false,
@@ -188,6 +246,11 @@ impl Job {
         let new = self.outcomes[self.outcomes_taken..].to_vec();
         self.outcomes_taken = self.outcomes.len();
         new
+    }
+
+    /// Checksums Fill CRCs worked out since the last call: (list index, CRC).
+    pub fn take_new_crcs(&mut self) -> Vec<(usize, String)> {
+        std::mem::take(&mut self.crcs)
     }
 
     /// Scan's updated list, once.
@@ -317,6 +380,7 @@ impl Job {
                     self.progress = p;
                 }
                 Event::Outcome(outcome) => self.outcomes.push(outcome),
+                Event::Crc(game, crc) => self.crcs.push((game, crc)),
                 Event::Finished(games) => {
                     self.result = games;
                     self.finished = true;
@@ -358,9 +422,9 @@ impl Job {
         if self.running() {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
-        let mut retry = false;
+        let mut action = JobAction::None;
         if !self.running() && !self.outcomes.is_empty() {
-            retry = self.results_ui(ui);
+            action = self.results_ui(ui);
         } else if self.running() {
             for (i, (text, value)) in [
                 (&self.progress.progress1_text, self.fraction()),
@@ -442,10 +506,7 @@ impl Job {
                 });
         });
 
-        if retry {
-            return JobAction::Retry(self.failed().iter().map(|o| o.input.clone()).collect());
-        }
-        JobAction::None
+        action
     }
 
     /// Cancel / Close button text for the header.
@@ -459,8 +520,9 @@ impl Job {
         }
     }
 
-    /// End-of-run summary for Process. Returns true when Retry was clicked.
-    fn results_ui(&self, ui: &mut egui::Ui) -> bool {
+    /// End-of-run summary for Process and Verify.
+    fn results_ui(&self, ui: &mut egui::Ui) -> JobAction {
+        let process = self.kind == JobKind::Process;
         let count = |level| self.outcomes.iter().filter(|o| o.level == level).count();
         let failed = self.failed();
         let cancelled = count(LogLevel::Info);
@@ -468,8 +530,8 @@ impl Job {
         let visuals = ui.visuals().clone();
         ui.horizontal_wrapped(|ui| {
             for (n, text, level) in [
-                (count(LogLevel::Completed), "completed", LogLevel::Completed),
-                (failed.len(), "failed", LogLevel::Error),
+                (count(LogLevel::Completed), if process { "completed" } else { "verified OK" }, LogLevel::Completed),
+                (failed.len(), if process { "failed" } else { "with problems" }, LogLevel::Error),
                 (count(LogLevel::Skipped), "skipped", LogLevel::Skipped),
                 (count(LogLevel::NotFound), "not in the list", LogLevel::NotFound),
                 (cancelled, "cancelled", LogLevel::Info),
@@ -478,7 +540,7 @@ impl Job {
                     let icon = match level {
                         LogLevel::Completed => "✔",
                         LogLevel::Error => "✖",
-                        _ => "●",
+                        _ => "⏺",
                     };
                     ui.label(
                         RichText::new(format!("{icon} {n} {text}"))
@@ -491,10 +553,10 @@ impl Job {
             }
         });
         let done: Vec<&FileOutcome> = self.outcomes.iter().filter(|o| o.level == LogLevel::Completed).collect();
-        if !done.is_empty() {
+        if process && !done.is_empty() {
             let input: u64 = done.iter().map(|o| o.input_bytes).sum();
             let output: u64 = done.iter().map(|o| o.output_bytes).sum();
-            let mut text = format!("{} in → {} out", format_bytes(input), format_bytes(output));
+            let mut text = format!("{} in ➡ {} out", format_bytes(input), format_bytes(output));
             if output < input && input > 0 {
                 let saved = input - output;
                 text.push_str(&format!(
@@ -505,8 +567,11 @@ impl Job {
             }
             ui.label(text);
         }
-        let mut retry = false;
+        let mut action = JobAction::None;
         ui.horizontal(|ui| {
+            if !process {
+                return;
+            }
             if ui.button("📂 Open Output Folder").clicked() {
                 let folder = match done.as_slice() {
                     [one] => one.output_folder.clone().unwrap_or_else(|| self.output_root.clone()),
@@ -514,13 +579,24 @@ impl Job {
                 };
                 open_folder(&folder);
             }
-            if !failed.is_empty() {
-                retry = ui.button(format!("⟳ Retry {} Failed", failed.len())).clicked();
+            let images: Vec<PathBuf> =
+                done.iter().filter_map(|o| o.output_folder.as_deref()).flat_map(inspect::output_images).collect();
+            if !images.is_empty()
+                && ui
+                    .button(format!("🔍 Verify Output{}", if images.len() == 1 { "" } else { "s" }))
+                    .on_hover_text("Read every sector of the images this run wrote")
+                    .clicked()
+            {
+                action = JobAction::Verify(images);
+            }
+            if !failed.is_empty() && ui.button(format!("⟳ Retry {} Failed", failed.len())).clicked() {
+                action = JobAction::Retry(failed.iter().map(|o| o.input.clone()).collect());
             }
         });
         if !failed.is_empty() {
             egui::CollapsingHeader::new(
-                RichText::new(format!("Failed ({})", failed.len())).color(level_color(LogLevel::Error, &visuals)),
+                RichText::new(format!("{} ({})", if process { "Failed" } else { "Problems" }, failed.len()))
+                    .color(level_color(LogLevel::Error, &visuals)),
             )
             .default_open(failed.len() <= 3)
             .show(ui, |ui| {
@@ -539,8 +615,57 @@ impl Job {
                 });
             });
         }
-        retry
+        action
     }
+}
+
+/// Verify run: reads every sector of each image, one outcome per image.
+fn verify_files(
+    files: &[PathBuf],
+    reporter: &mut Reporter,
+    cancel: &AtomicBool,
+    on_outcome: &mut dyn FnMut(FileOutcome),
+) {
+    let sizes: Vec<u64> = files.iter().map(|f| input_size(f)).collect();
+    reporter.progress.bytes_total = sizes.iter().sum();
+    let mut base = 0;
+    for (i, file) in files.iter().enumerate() {
+        let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        reporter.begin_item(base, sizes[i]);
+        reporter.set_overall(i as f32 / files.len() as f32, format!("Verifying {} of {}", i + 1, files.len()));
+        reporter.log(LogLevel::Info, format!("Verifying '{name}'..."));
+        let result = {
+            let mut progress = |p: f32| reporter.set_current(p, "Reading sectors...");
+            inspect::verify(file, &mut progress, cancel)
+        };
+        let (level, message) = match result {
+            Ok(r) if r.cancelled => (LogLevel::Info, "Cancelled.".to_string()),
+            Ok(r) if r.ok() => {
+                (LogLevel::Completed, format!("'{name}': all {} sectors read, CRC32 {}.", r.sectors, r.crc_string()))
+            }
+            Ok(r) => {
+                (LogLevel::Error, format!("'{name}': {} of {} sectors unreadable.", r.unreadable_count, r.sectors))
+            }
+            Err(e) => (LogLevel::Error, format!("'{name}': {e}")),
+        };
+        reporter.log(level, message.clone());
+        reporter.blank();
+        on_outcome(FileOutcome {
+            input: file.clone(),
+            game: None,
+            level,
+            message,
+            input_bytes: sizes[i],
+            output_bytes: 0,
+            output_folder: None,
+        });
+        base += sizes[i];
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+    }
+    reporter.progress.progress1 = 1.0;
+    reporter.send();
 }
 
 /// "about 3 min left", "about 1 h 20 min left", "less than a minute left"

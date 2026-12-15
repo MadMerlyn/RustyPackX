@@ -2,8 +2,10 @@
 
 pub mod archive;
 pub mod attach;
+pub mod clashes;
 pub mod config;
 pub mod gamedata;
+pub mod inspect;
 mod json;
 pub mod log;
 pub mod preflight;

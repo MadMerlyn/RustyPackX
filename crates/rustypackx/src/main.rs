@@ -7,6 +7,7 @@ mod app;
 mod cracktro;
 mod folders;
 mod history;
+mod inspector;
 mod jobs;
 mod matrix;
 mod plan;

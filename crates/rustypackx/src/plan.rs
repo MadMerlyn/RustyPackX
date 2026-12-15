@@ -90,6 +90,33 @@ impl PlanCheck {
         }
     }
 
+    /// Re-matches files to the list after undo / redo added or removed entries.
+    pub fn resync(&mut self, games: &[GameData]) {
+        let Some(Ok(items)) = &mut self.result else { return };
+        let mut reassign = Vec::new();
+        for item in items.iter_mut() {
+            let Some(xbe) = item.xbe.clone() else { continue };
+            let matches =
+                |g: &GameData| g.title_id == xbe.title_id && g.region == xbe.region && g.version == xbe.version;
+            if item.game.is_some_and(|i| games.get(i).is_some_and(matches)) {
+                continue;
+            }
+            item.game = None;
+            item.output = None;
+            item.note = None;
+            item.status = PlanStatus::NotInList;
+            if let Some(i) = games.iter().position(matches) {
+                reassign.push((xbe, i));
+            }
+        }
+        for (xbe, i) in reassign {
+            self.assign(&xbe, i, games);
+        }
+        if let Some(Ok(items)) = &mut self.result {
+            items.sort_by_key(|i| status_rank(&i.status));
+        }
+    }
+
     /// A game was added to the list for `identity`: every file with that XBE now matches it.
     pub fn assign(&mut self, identity: &XbeIdentity, index: usize, games: &[GameData]) {
         let Some(Ok(items)) = &mut self.result else { return };
@@ -194,7 +221,7 @@ impl PlanCheck {
         let skipped: Vec<usize> =
             items.iter().filter(|i| i.status == PlanStatus::Skipped).filter_map(|i| i.game).collect();
 
-        ui.heading(if items.is_empty() { "Nothing to process" } else { "Ready to process" });
+        ui.heading(if ready.is_empty() { "Nothing to process yet" } else { "Ready to process" });
         ui.add_space(4.0);
         if items.is_empty() {
             if self.dropped {
@@ -208,7 +235,7 @@ impl PlanCheck {
                 let dark = ui.visuals().dark_mode;
                 let chip = |ui: &mut egui::Ui, n: usize, text: &str, status: &PlanStatus| {
                     if n > 0 {
-                        ui.label(RichText::new(format!("● {n} {text}")).color(status_color(status, dark)).strong());
+                        ui.label(RichText::new(format!("⏺ {n} {text}")).color(status_color(status, dark)).strong());
                         ui.add_space(10.0);
                     }
                 };

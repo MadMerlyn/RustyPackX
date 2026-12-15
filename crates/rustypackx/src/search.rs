@@ -76,6 +76,7 @@ pub enum Flag {
     Selected,
     Found,
     Done,
+    Clash,
 }
 
 /// Per-row facts the `is:` filters look at.
@@ -86,10 +87,12 @@ pub struct RowState {
     pub found: bool,
     /// Its output folder exists.
     pub done: bool,
+    /// Gets in another entry's way (same XBE identity, or same output folder while ticked).
+    pub clash: bool,
 }
 
 /// A parsed search: every term must match. `key:value` limits a term to one column,
-/// `is:ticked`, `is:unticked`, `is:invalid`, `is:selected`, `is:found`, `is:done` filter by state.
+/// `is:ticked`, `is:unticked`, `is:invalid`, `is:selected`, `is:found`, `is:done`, `is:clash` filter by state.
 #[derive(Default)]
 pub struct Query {
     terms: Vec<(Option<Field>, String)>,
@@ -110,6 +113,7 @@ impl Query {
                         "selected" => query.flags.push(Flag::Selected),
                         "found" => query.flags.push(Flag::Found),
                         "done" => query.flags.push(Flag::Done),
+                        "clash" | "duplicate" => query.flags.push(Flag::Clash),
                         _ => {}
                     }
                     continue;
@@ -134,6 +138,7 @@ impl Query {
             Flag::Selected => state.selected,
             Flag::Found => state.found,
             Flag::Done => state.done,
+            Flag::Clash => state.clash,
         });
         flags
             && self.terms.iter().all(|(field, term)| match field {

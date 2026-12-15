@@ -8,6 +8,8 @@ authors.workspace = true
 
 [dependencies]
 eframe = { version = "0.38.0", features = ["persistence"] }
+# The symbols used in the UI (✔ ⚠ ▾ 📂...) are in the emoji fonts, which egui leaves out by default.
+egui = { version = "0.38.0", features = ["monochrome_emoji_fonts"] }
 egui_extras = "0.38.0"
 image = { version = "0.25.10", default-features = false, features = ["ico", "jpeg", "png"] }
 rfd = "0.18.0"
@@ -15,9 +17,14 @@ rodio = { version = "0.23.0", default-features = false, features = ["playback", 
 rustfft = "6.4.1"
 raw-window-handle = "0.6.2"
 rustypackx-core = { path = "../rustypackx-core" }
+xboxkit = { path = "../xboxkit" }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
 
 [build-dependencies]
 embed-resource = "3.0.12"
+
+[dev-dependencies]
+egui_kittest = { version = "0.38.0", features = ["eframe", "snapshot", "wgpu"] }
+crc32fast = "1.5.0"

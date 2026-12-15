@@ -12,7 +12,8 @@ use crate::app::ACCENT;
 pub enum AddAction {
     None,
     Cancel,
-    Add(Box<GameData>, XbeIdentity),
+    /// The entry, the XBE it was made from, and the image to work out its checksum from.
+    Add(Box<GameData>, XbeIdentity, Option<PathBuf>),
 }
 
 pub struct AddGame {
@@ -20,12 +21,21 @@ pub struct AddGame {
     identity: XbeIdentity,
     input: PathBuf,
     sections: Vec<String>,
+    /// Work out the ISO checksum afterwards (only offered for .iso images).
+    fill_crc: bool,
 }
 
 impl AddGame {
     pub fn new(identity: XbeIdentity, section: &str, sections: Vec<String>, input: PathBuf) -> Self {
-        let entry = suggest_entry(section, &identity.title_id, &identity.region, &identity.version, &identity.title);
-        Self { entry, identity, input, sections }
+        // Some XBEs (debug builds, homebrew) have no title: suggest names from the file instead.
+        let title = if identity.title.trim().is_empty() {
+            xboxkit::slices::name_from_slice(&input)
+        } else {
+            identity.title.clone()
+        };
+        let entry = suggest_entry(section, &identity.title_id, &identity.region, &identity.version, &title);
+        let fill_crc = input.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso"));
+        Self { entry, identity, input, sections, fill_crc }
     }
 
     pub fn ui(&mut self, ctx: &egui::Context) -> AddAction {
@@ -54,7 +64,7 @@ impl AddGame {
                 ui.label("List");
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut e.section).desired_width(200.0));
-                    ui.menu_button("▾", |ui| {
+                    ui.menu_button("⏷", |ui| {
                         for s in &self.sections {
                             if ui.button(s).clicked() {
                                 e.section = s.clone();
@@ -110,11 +120,20 @@ impl AddGame {
                 problems.push("Letter: required".into());
             }
             ui.add_space(6.0);
-            ui.label(
-                RichText::new("The ISO checksum is left empty; the entry matches this image by its XBE.")
+            if self.input.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso")) {
+                ui.checkbox(
+                    &mut self.fill_crc,
+                    "Work out its ISO checksum afterwards (reads the whole image, in the background)",
+                );
+            } else {
+                ui.label(
+                    RichText::new(
+                        "The ISO checksum is left empty: a CCI's checksum would not match the original dump.",
+                    )
                     .weak()
                     .small(),
-            );
+                );
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let add = egui::Button::new(RichText::new("Add and tick for processing").strong()).fill(ACCENT);
@@ -122,7 +141,11 @@ impl AddGame {
                 let response =
                     if problems.is_empty() { response } else { response.on_disabled_hover_text(problems.join("\n")) };
                 if response.clicked() {
-                    action = AddAction::Add(Box::new(self.entry.clone()), self.identity.clone());
+                    action = AddAction::Add(
+                        Box::new(self.entry.clone()),
+                        self.identity.clone(),
+                        self.fill_crc.then(|| self.input.clone()),
+                    );
                 }
                 if ui.button("Cancel").clicked() {
                     action = AddAction::Cancel;

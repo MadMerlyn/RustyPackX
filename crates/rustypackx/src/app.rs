@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
+use rustypackx_core::clashes::find_clashes;
 use rustypackx_core::repacker::{FileOutcome, find_inputs, is_accepted, output_names};
 use rustypackx_core::{
     ALL_SECTIONS, CompressOption, Config, GameData, GroupingOption, LogLevel, ScrubOption, gamedata, is_all_sections,
@@ -16,6 +17,7 @@ use crate::addgame::{AddAction, AddGame};
 use crate::cracktro::Cracktro;
 use crate::folders::{Folders, Slot};
 use crate::history::{Change, History};
+use crate::inspector::Inspector;
 use crate::jobs::{Job, JobAction, JobKind};
 use crate::matrix::CodeRain;
 use crate::plan::{PlanAction, PlanCheck};
@@ -112,6 +114,8 @@ enum RowAction {
     CopyRows,
     OpenOutput,
     SelectAll,
+    FillCrc,
+    Inspect,
 }
 
 struct Message {
@@ -119,10 +123,28 @@ struct Message {
     text: String,
 }
 
+/// Where the list and config are saved (`None`: next to the executable).
+#[derive(Default)]
+pub struct Files {
+    pub list: Option<PathBuf>,
+    pub config: Option<PathBuf>,
+}
+
+impl Files {
+    fn save_list(&self, games: &[GameData]) -> std::io::Result<()> {
+        match &self.list {
+            Some(path) => gamedata::save_to(path, games),
+            None => gamedata::save(games),
+        }
+    }
+}
+
 /// A run waiting for the current one to finish.
 struct Queued {
     kind: JobKind,
     files: Option<Vec<PathBuf>>,
+    /// Fill CRCs: the list entry of each file.
+    targets: Vec<usize>,
 }
 
 /// Same game identity (title ID, region, version).
@@ -154,6 +176,10 @@ pub struct RustyApp {
     queue: VecDeque<Queued>,
     plan: Option<PlanCheck>,
     add_game: Option<AddGame>,
+    inspectors: Vec<Inspector>,
+    /// Entries that get in each other's way, with why; and what they were worked out for.
+    clashes: HashMap<usize, String>,
+    clash_basis: Option<(u64, String, GroupingOption, bool)>,
     folders: Folders,
     /// Games the last check found in the input, with their files.
     found: HashMap<usize, PathBuf>,
@@ -166,6 +192,7 @@ pub struct RustyApp {
     exit_when_idle: bool,
     allow_close: bool,
     shown_dirty_title: Option<bool>,
+    files: Files,
     taskbar: Taskbar,
     message: Option<Message>,
     about: Option<Cracktro>,
@@ -174,6 +201,23 @@ pub struct RustyApp {
 
 impl RustyApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let config = Config::load();
+        let (games, load_error) = match gamedata::load() {
+            Ok(g) => (g, None),
+            Err(e) => (Vec::new(), Some(format!("Unable to load RepackList.json: {e}"))),
+        };
+        Self::with_data(cc, games, load_error, config, Files::default(), true)
+    }
+
+    /// The app with a given list and config. `files` says where they are saved.
+    pub fn with_data(
+        cc: &eframe::CreationContext<'_>,
+        games: Vec<GameData>,
+        load_error: Option<String>,
+        config: Config,
+        files: Files,
+        show_splash: bool,
+    ) -> Self {
         let ctx = &cc.egui_ctx;
         for theme in [egui::Theme::Dark, egui::Theme::Light] {
             let mut visuals = theme.default_visuals();
@@ -183,11 +227,6 @@ impl RustyApp {
             ctx.set_visuals_of(theme, visuals);
         }
 
-        let config = Config::load();
-        let (games, load_error) = match gamedata::load() {
-            Ok(g) => (g, None),
-            Err(e) => (Vec::new(), Some(format!("Unable to load RepackList.json: {e}"))),
-        };
         let mut sections: Vec<String> = games.iter().map(|g| g.section.clone()).collect();
         sections.sort();
         sections.dedup();
@@ -203,7 +242,7 @@ impl RustyApp {
             Some((*SortColumn::ALL.get(column.parse::<usize>().ok()?)?, ascending == "1"))
         });
 
-        let splash = image::load_from_memory(SPLASH).ok().map(|img| {
+        let splash = image::load_from_memory(SPLASH).ok().filter(|_| show_splash).map(|img| {
             let rgba = img.to_rgba8();
             let size = [rgba.width() as usize, rgba.height() as usize];
             let image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
@@ -237,6 +276,9 @@ impl RustyApp {
             queue: VecDeque::new(),
             plan: None,
             add_game: None,
+            inspectors: Vec::new(),
+            clashes: HashMap::new(),
+            clash_basis: None,
             folders: Folders::load(cc.storage),
             found: HashMap::new(),
             done: HashSet::new(),
@@ -250,6 +292,7 @@ impl RustyApp {
             message: None,
             about: None,
             splash,
+            files,
         }
     }
 
@@ -284,7 +327,10 @@ impl RustyApp {
 
     fn save_config_if_changed(&mut self) {
         if self.config != self.saved_config {
-            let _ = self.config.save();
+            let _ = match &self.files.config {
+                Some(path) => self.config.save_to(path),
+                None => self.config.save(),
+            };
             self.saved_config = self.config.clone();
         }
     }
@@ -294,6 +340,7 @@ impl RustyApp {
             selected: self.selected.contains(&i),
             found: self.found.contains_key(&i),
             done: self.done.contains(&i),
+            clash: self.clashes.contains_key(&i),
         }
     }
 
@@ -303,14 +350,19 @@ impl RustyApp {
 
     /// Starts a run now, or after the current one.
     fn enqueue(&mut self, kind: JobKind, files: Option<Vec<PathBuf>>, ctx: &egui::Context) {
+        self.enqueue_for(kind, files, Vec::new(), ctx);
+    }
+
+    /// Like [`Self::enqueue`], with the list entry of each file (Fill CRCs).
+    fn enqueue_for(&mut self, kind: JobKind, files: Option<Vec<PathBuf>>, targets: Vec<usize>, ctx: &egui::Context) {
         if self.busy() {
-            self.queue.push_back(Queued { kind, files });
+            self.queue.push_back(Queued { kind, files, targets });
         } else {
-            self.start_job(kind, files, ctx);
+            self.start_job(kind, files, targets, ctx);
         }
     }
 
-    fn start_job(&mut self, kind: JobKind, files: Option<Vec<PathBuf>>, ctx: &egui::Context) {
+    fn start_job(&mut self, kind: JobKind, files: Option<Vec<PathBuf>>, targets: Vec<usize>, ctx: &egui::Context) {
         self.folders.remember(&self.config);
         // Drop the oldest finished runs.
         while self.runs.len() >= MAX_RUNS {
@@ -327,6 +379,7 @@ impl RustyApp {
             self.config.clone(),
             self.section_filter(),
             files,
+            targets,
             ctx.clone(),
         ));
         self.run_view = self.runs.len() - 1;
@@ -353,7 +406,7 @@ impl RustyApp {
     }
 
     fn save_list(&mut self) -> bool {
-        match gamedata::save(&self.games) {
+        match self.files.save_list(&self.games) {
             Ok(()) => {
                 self.saved = self.games.clone();
                 self.dirty = false;
@@ -370,10 +423,67 @@ impl RustyApp {
     fn undo(&mut self) {
         self.history.undo(&mut self.games);
         self.selected.retain(|&i| i < self.games.len());
+        self.after_list_change();
     }
 
     fn redo(&mut self) {
         self.history.redo(&mut self.games);
+        self.after_list_change();
+    }
+
+    /// Entries may have been added or removed: keep the open check and the marks in step.
+    fn after_list_change(&mut self) {
+        if let Some(plan) = &mut self.plan {
+            plan.resync(&self.games);
+        }
+        let len = self.games.len();
+        self.found.retain(|&i, _| i < len);
+        self.done.retain(|&i| i < len);
+    }
+
+    /// Fill CRCs for these rows: those with no checksum that the last check found an image for.
+    fn fill_crcs(&mut self, rows: &[usize], ctx: &egui::Context) {
+        let missing: Vec<usize> =
+            rows.iter().copied().filter(|&i| self.games.get(i).is_some_and(|g| g.iso_checksum.is_empty())).collect();
+        if missing.is_empty() {
+            self.message("Fill Missing CRCs", "The selected rows already have ISO checksums.");
+            return;
+        }
+        let (targets, files): (Vec<usize>, Vec<PathBuf>) =
+            missing.iter().filter_map(|&i| Some((i, self.found.get(&i)?.clone()))).unzip();
+        let unknown = missing.len() - targets.len();
+        if targets.is_empty() {
+            self.message(
+                "Fill Missing CRCs",
+                "The checksum is read from the game's image, so it has to be found first: \
+                 press Process (or drop the images on the window) to check the input, then try again.",
+            );
+            return;
+        }
+        if unknown > 0 {
+            self.message(
+                "Fill Missing CRCs",
+                format!("{unknown} of the rows were not found by the last input check and are skipped."),
+            );
+        }
+        self.enqueue_for(JobKind::FillCrc, Some(files), targets, ctx);
+    }
+
+    /// Opens an image in the inspector (or brings its window back).
+    fn inspect(&mut self, path: PathBuf, ctx: &egui::Context) {
+        if !self.inspectors.iter().any(|i| i.path == path) {
+            self.inspectors.push(Inspector::new(path, ctx));
+        }
+    }
+
+    /// Recomputes clashing entries when the list or the output settings change.
+    fn update_clashes(&mut self) {
+        let c = &self.config;
+        let basis = (self.history.revision, c.output_path.clone(), c.grouping_option, c.uppercase);
+        if self.clash_basis.as_ref() != Some(&basis) {
+            self.clashes = find_clashes(&self.games, &self.config);
+            self.clash_basis = Some(basis);
+        }
     }
 
     /// A game finished processing: untick it, and record that in RepackList.json without
@@ -387,7 +497,7 @@ impl RustyApp {
             && same_game(saved, game)
         {
             saved.set_process(false);
-            if let Err(e) = gamedata::save(&self.saved) {
+            if let Err(e) = self.files.save_list(&self.saved) {
                 self.message("Process", format!("Unable to update RepackList.json: {e}"));
             }
         }
@@ -416,9 +526,11 @@ impl RustyApp {
         let mut finished = false;
         let mut outcomes = Vec::new();
         let mut scans = Vec::new();
+        let mut crcs: Vec<(usize, String)> = Vec::new();
         for job in &mut self.runs {
             job.pump();
             outcomes.extend(job.take_new_outcomes());
+            crcs.extend(job.take_new_crcs());
             if let Some(updated) = job.take_result() {
                 scans.push(updated);
             }
@@ -429,6 +541,18 @@ impl RustyApp {
         }
         for updated in scans {
             self.apply_scan(updated);
+        }
+        if !crcs.is_empty() {
+            // All checksums that arrived this frame are one undo step.
+            let mut changes = Vec::new();
+            for (i, crc) in &crcs {
+                let i = *i;
+                if let Some(game) = self.games.get_mut(i) {
+                    changes.push(Change::Row(i, game.clone()));
+                    game.iso_checksum = crc.clone();
+                }
+            }
+            self.history.record(changes);
         }
         if finished {
             self.done_basis = None;
@@ -442,7 +566,7 @@ impl RustyApp {
             && !self.exit_when_idle
             && let Some(next) = self.queue.pop_front()
         {
-            self.start_job(next.kind, next.files, ctx);
+            self.start_job(next.kind, next.files, next.targets, ctx);
         }
 
         let state = match (self.runs.iter().find(|j| j.running()), self.runs.get(self.run_view), &self.plan) {
@@ -509,6 +633,18 @@ impl RustyApp {
             self.config.input_path = folder.display().to_string();
             return;
         }
+        // Shift + drop: inspect the images instead of processing them.
+        if ctx.input(|i| i.modifiers.shift) {
+            for path in dropped.into_iter().filter(|p| {
+                matches!(
+                    p.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
+                    Some("iso" | "cci")
+                )
+            }) {
+                self.inspect(path, ctx);
+            }
+            return;
+        }
         let mut files = Vec::new();
         for path in dropped {
             if path.is_dir() {
@@ -534,7 +670,7 @@ impl RustyApp {
         painter.rect_filled(screen, 0.0, Color32::from_black_alpha(170));
         painter.rect_stroke(screen.shrink(12.0), 12.0, egui::Stroke::new(3.0, ACCENT), egui::StrokeKind::Inside);
         let text = if hovering == 1 {
-            "Drop a folder to make it the Input folder,\nor an image / archive to check it for processing"
+            "Drop a folder to make it the Input folder,\nor an image / archive to check it for processing\n(hold Shift to inspect it instead)"
         } else {
             "Drop to check these files for processing"
         };
@@ -594,6 +730,20 @@ impl RustyApp {
                 }
             }
             RowAction::SelectAll => self.selected.extend(rows),
+            RowAction::FillCrc => self.fill_crcs(&targets, ctx),
+            RowAction::Inspect => {
+                if let Some(path) = targets.first().and_then(|i| self.found.get(i)).cloned() {
+                    self.inspect(path, ctx);
+                }
+            }
+        }
+    }
+
+    fn open_image_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(path) =
+            rfd::FileDialog::new().set_title("Open Image").add_filter("Xbox images", &["iso", "cci"]).pick_file()
+        {
+            self.inspect(path, ctx);
         }
     }
 
@@ -667,6 +817,10 @@ impl RustyApp {
                     self.save_list();
                     ui.close();
                 }
+                if ui.add(egui::Button::new("Open Image...").shortcut_text("Ctrl+O")).clicked() {
+                    self.open_image_dialog(ui.ctx());
+                    ui.close();
+                }
                 if ui.button("Export Selected...").clicked() {
                     self.export_selected();
                     ui.close();
@@ -695,6 +849,25 @@ impl RustyApp {
                 }
                 if ui.add(egui::Button::new("Clear Selection").shortcut_text("Esc")).clicked() {
                     self.selected.clear();
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .button("Fill Missing CRCs for Selection")
+                    .on_hover_text("Work out the ISO checksum of selected rows from the images the last check found")
+                    .clicked()
+                {
+                    let rows: Vec<usize> = self.selected.iter().copied().collect();
+                    let ctx = ui.ctx().clone();
+                    self.fill_crcs(&rows, &ctx);
+                    ui.close();
+                }
+                if ui
+                    .button(format!("Show Clashes ({})", self.clashes.len()))
+                    .on_hover_text("Entries with the same XBE identity, or ticked entries sharing an output folder")
+                    .clicked()
+                {
+                    self.search = "is:clash".into();
                     ui.close();
                 }
             });
@@ -763,6 +936,14 @@ impl RustyApp {
                     text.push_str(&format!("  ·  {} found", group_digits(self.found.len())));
                 }
                 ui.label(RichText::new(text).weak());
+                if !self.clashes.is_empty()
+                    && ui
+                        .link(RichText::new(format!("⚠ {} clashes", group_digits(self.clashes.len()))).color(AMBER))
+                        .on_hover_text("Show entries that get in each other's way")
+                        .clicked()
+                {
+                    self.search = "is:clash".into();
+                }
             });
         });
     }
@@ -801,7 +982,8 @@ impl RustyApp {
             ui.label(highlight_job(text, &terms, font.clone(), text_color, mark));
         };
         let selection_count = self.selected.len();
-        let focus = ui.ctx().memory(|m| m.focused());
+        // Only typing is merged into one undo step; clicks (ticks) each get their own.
+        let focus = if ui.ctx().text_edit_focused() { ui.ctx().memory(|m| m.focused()) } else { None };
         let mut edits: Vec<(usize, GameData)> = Vec::new();
         let dark = ui.visuals().dark_mode;
         let found_color = Color32::from_rgb(80, 170, 255);
@@ -830,7 +1012,7 @@ impl RustyApp {
                     .sense(egui::Sense::click())
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                     .column(Column::exact(60.0))
-                    .column(Column::exact(34.0))
+                    .column(Column::exact(46.0))
                     .column(Column::initial(75.0))
                     .column(Column::initial(75.0))
                     .column(Column::initial(65.0))
@@ -848,7 +1030,7 @@ impl RustyApp {
                             header.col(|ui| self.header_button(ui, label, column));
                         }
                         header.col(|ui| {
-                            ui.label("").on_hover_text("● found in the input folder · ✔ already in the output folder");
+                            ui.label("").on_hover_text("⏺ found in the input folder · ✔ already in the output folder · ⚠ clashes with another entry");
                         });
                         for (label, column) in headers {
                             header.col(|ui| self.header_button(ui, label, column));
@@ -874,14 +1056,22 @@ impl RustyApp {
                             };
                             row.col(|ui| {
                                 let mut process = game.is_process();
-                                if ui.checkbox(&mut process, "").changed() {
+                                let tick = ui.checkbox(&mut process, "");
+                                // A name for screen readers (and the UI tests).
+                                tick.widget_info(|| {
+                                    egui::WidgetInfo::selected(egui::accesskit::Role::CheckBox, true, process, "Tick for processing")
+                                });
+                                if tick.changed() {
                                     game.set_process(process);
                                 }
                             });
                             row.col(|ui| {
                                 if let Some(file) = self.found.get(&index) {
-                                    ui.label(RichText::new("●").color(found_color))
+                                    ui.label(RichText::new("⏺").color(found_color))
                                         .on_hover_text(format!("Found in the input: {}", file.display()));
+                                }
+                                if let Some(why) = self.clashes.get(&index) {
+                                    ui.label(RichText::new("⚠").color(AMBER)).on_hover_text(why);
                                 }
                                 if self.done.contains(&index) {
                                     ui.label(RichText::new("✔").color(done_color))
@@ -935,13 +1125,19 @@ impl RustyApp {
                             if response.secondary_clicked() {
                                 secondary = Some(index);
                             }
+                            let found_here = self.found.get(&index).is_some_and(|p| {
+                                matches!(
+                                    p.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
+                                    Some("iso" | "cci")
+                                )
+                            });
                             response.context_menu(|ui| {
                                 let n = selection_count.max(1);
                                 let rows_text = if n == 1 { "row".to_string() } else { format!("{n} rows") };
                                 for (text, action) in [
                                     (format!("☑ Tick {rows_text} for processing"), RowAction::Tick(true)),
                                     (format!("☐ Untick {rows_text}"), RowAction::Tick(false)),
-                                    (format!("⇄ Invert ticks on {rows_text}"), RowAction::InvertTick),
+                                    (format!("🔁 Invert ticks on {rows_text}"), RowAction::InvertTick),
                                 ] {
                                     if ui.button(text).clicked() {
                                         row_action = Some(action);
@@ -960,6 +1156,13 @@ impl RustyApp {
                                 ui.separator();
                                 if ui.button("Select All Shown (Ctrl+A)").clicked() {
                                     row_action = Some(RowAction::SelectAll);
+                                }
+                                ui.separator();
+                                if ui.button("Fill Missing CRCs").clicked() {
+                                    row_action = Some(RowAction::FillCrc);
+                                }
+                                if found_here && ui.button("🔍 Inspect Image").clicked() {
+                                    row_action = Some(RowAction::Inspect);
                                 }
                             });
                         });
@@ -1096,7 +1299,7 @@ impl RustyApp {
                 self.save_list();
             }
             if self.dirty {
-                ui.label(RichText::new("● Unsaved changes").color(AMBER));
+                ui.label(RichText::new("⏺ Unsaved changes").color(AMBER));
             }
             if ui.button("Export Selected").clicked() {
                 self.export_selected();
@@ -1142,6 +1345,9 @@ impl RustyApp {
         }
         if ctx.input_mut(|i| i.consume_shortcut(&shortcut(egui::Modifiers::COMMAND, egui::Key::P))) {
             self.start_process(None, ctx);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcut(egui::Modifiers::COMMAND, egui::Key::O))) {
+            self.open_image_dialog(ctx);
         }
         if ctx.text_edit_focused() {
             return;
@@ -1191,7 +1397,7 @@ impl RustyApp {
             match form.ui(ctx) {
                 AddAction::None => {}
                 AddAction::Cancel => self.add_game = None,
-                AddAction::Add(entry, identity) => {
+                AddAction::Add(entry, identity, crc_from) => {
                     self.add_game = None;
                     if !self.sections.iter().any(|s| s.eq_ignore_ascii_case(&entry.section)) {
                         self.sections.push(entry.section.clone());
@@ -1203,9 +1409,15 @@ impl RustyApp {
                     if let Some(plan) = &mut self.plan {
                         plan.assign(&identity, index, &self.games);
                     }
+                    if let Some(file) = crc_from {
+                        self.enqueue_for(JobKind::FillCrc, Some(vec![file]), vec![index], ctx);
+                    }
                 }
             }
         }
+
+        let games = &self.games;
+        self.inspectors.retain_mut(|inspector| inspector.ui(ctx, games));
 
         if self.exit_prompt {
             self.exit_dialog(ctx);
@@ -1348,8 +1560,10 @@ impl RustyApp {
             && let Some(job) = self.runs.get_mut(self.run_view)
         {
             ui.separator();
-            if let JobAction::Retry(files) = job.body_ui(ui) {
-                retry = Some(files);
+            match job.body_ui(ui) {
+                JobAction::None => {}
+                JobAction::Retry(files) => retry = Some((JobKind::Process, files)),
+                JobAction::Verify(files) => retry = Some((JobKind::Verify, files)),
             }
         }
         if let Some(i) = unqueue {
@@ -1359,9 +1573,9 @@ impl RustyApp {
             self.runs.remove(i);
             self.run_view = self.runs.len().saturating_sub(1);
         }
-        if let Some(files) = retry {
+        if let Some((kind, files)) = retry {
             let ctx = ui.ctx().clone();
-            self.enqueue(JobKind::Process, Some(files), &ctx);
+            self.enqueue(kind, Some(files), &ctx);
         }
     }
 
@@ -1467,13 +1681,14 @@ impl eframe::App for RustyApp {
         let ctx = ui.ctx().clone();
         self.update_runs(&ctx);
         self.update_done();
+        self.update_clashes();
         if self.history.revision != self.dirty_revision {
             self.dirty_revision = self.history.revision;
             self.dirty = self.games != self.saved;
         }
         if self.shown_dirty_title != Some(self.dirty) {
             self.shown_dirty_title = Some(self.dirty);
-            let mark = if self.dirty { " ●" } else { "" };
+            let mark = if self.dirty { " *" } else { "" };
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
                 "RustyPackX V{}{mark}",
                 rustypackx_core::VERSION
@@ -1550,3 +1765,6 @@ mod tests {
         assert_eq!(group_digits(1234567), "1,234,567");
     }
 }
+
+#[cfg(test)]
+mod ui_tests;
