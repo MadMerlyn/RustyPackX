@@ -402,3 +402,46 @@ fn every_ui_symbol_has_a_glyph() {
     missing.dedup();
     assert!(missing.is_empty(), "characters the fonts cannot draw:\n{}", missing.join("\n"));
 }
+
+/// Shrinking the window must not strand anything off the right edge: the grid and the config
+/// panel stay inside the window and scroll sideways to reach the rest.
+#[test]
+fn narrow_window_keeps_everything_reachable() {
+    let fx = Fixture::new("narrow");
+    let games: Vec<GameData> = (0..10)
+        .map(|i| gamedata::suggest_entry("Main", &format!("4D53{i:04X}"), "USA", "00000001", &format!("Game {i}")))
+        .collect();
+    let mut harness = harness(games, fx.config(), fx.files());
+    harness.step();
+    harness.set_size(egui::vec2(820.0, 560.0));
+    for _ in 0..3 {
+        harness.step();
+    }
+    let width = 820.0;
+    let off_screen = |h: &Harness<'_, RustyApp>, label: &str| {
+        h.get_all_by_label(label).filter(|n| n.rect().max.x > width + 0.5).count()
+    };
+    assert!(off_screen(&harness, "...") > 0, "the folder buttons start out of view");
+    assert!(harness.get_by_label("ISO Checksum").rect().min.x > width, "the last columns start out of view");
+
+    // Scroll the grid and the config panel all the way right.
+    for y in [150.0, 400.0] {
+        harness.hover_at(egui::pos2(400.0, y));
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(-3000.0, 0.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Default::default(),
+            source: egui::MouseWheelSource::Wheel,
+        });
+        harness.step();
+    }
+    for _ in 0..30 {
+        harness.step();
+    }
+    assert_eq!(off_screen(&harness, "..."), 0, "every folder button can be scrolled into view");
+    let checksum = harness.get_by_label("ISO Checksum").rect();
+    assert!(checksum.max.x <= width, "the last columns can be scrolled into view: {checksum:?}");
+    // The credits button stays on screen.
+    assert!(harness.get_by_label_contains("Rust port by MadMerlyn").rect().max.x <= width + 0.5);
+}

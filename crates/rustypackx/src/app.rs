@@ -226,6 +226,9 @@ impl RustyApp {
             visuals.hyperlink_color = Color32::from_rgb(0x40, 0xC0, 0x40);
             ctx.set_visuals_of(theme, visuals);
         }
+        // Solid scroll bars: egui's default floating ones stay hidden until hovered, so the
+        // sideways scroll of the grid and the config panel is easy to miss.
+        ctx.all_styles_mut(|style| style.spacing.scroll = egui::style::ScrollStyle::solid());
 
         let mut sections: Vec<String> = games.iter().map(|g| g.section.clone()).collect();
         sections.sort();
@@ -900,7 +903,7 @@ impl RustyApp {
             ui.add_space(8.0);
             let search = ui.add(
                 egui::TextEdit::singleline(&mut self.search)
-                    .desired_width(360.0)
+                    .desired_width((ui.available_width() - 480.0).clamp(160.0, 360.0))
                     .hint_text("🔍 Search all columns   e.g.  halo region:usa is:ticked"),
             );
             let search = search.on_hover_text(
@@ -935,7 +938,7 @@ impl RustyApp {
                 if !self.found.is_empty() {
                     text.push_str(&format!("  ·  {} found", group_digits(self.found.len())));
                 }
-                ui.label(RichText::new(text).weak());
+                ui.add(egui::Label::new(RichText::new(text).weak()).truncate());
                 if !self.clashes.is_empty()
                     && ui
                         .link(RichText::new(format!("⚠ {} clashes", group_digits(self.clashes.len()))).color(AMBER))
@@ -1004,7 +1007,8 @@ impl RustyApp {
         ];
 
         egui::Frame::group(ui.style()).stroke(egui::Stroke::new(2.0, ACCENT)).show(ui, |ui| {
-            egui::ScrollArea::horizontal().show(ui, |ui| {
+            // Fill the frame, and scroll sideways when the columns are wider than the window.
+            egui::ScrollArea::horizontal().id_salt("games-scroll").auto_shrink([false, false]).show(ui, |ui| {
                 TableBuilder::new(ui)
                     .id_salt("games")
                     .striped(true)
@@ -1022,7 +1026,7 @@ impl RustyApp {
                     .column(Column::initial(260.0).clip(true))
                     .column(Column::initial(230.0).clip(true))
                     .column(Column::initial(95.0))
-                    .column(Column::remainder().clip(true))
+                    .column(Column::remainder().at_least(160.0).clip(true))
                     .min_scrolled_height(0.0)
                     .header(text_height + 4.0, |mut header| {
                         let mut headers = headers.into_iter();
@@ -1234,61 +1238,72 @@ impl RustyApp {
         ui.add_space(6.0);
         ui.label(RichText::new("Config").strong());
         ui.add_space(4.0);
+        let compact = ui.ctx().content_rect().width() < 1300.0;
         egui::Frame::group(ui.style()).stroke(egui::Stroke::new(2.0, ACCENT)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal_top(|ui| {
-                let c = &mut self.config;
-                egui::Grid::new("options").num_columns(2).spacing([20.0, 8.0]).min_col_width(160.0).show(ui, |ui| {
-                    ui.label("Grouping Option");
-                    egui::ComboBox::from_id_salt("grouping")
-                        .width(150.0)
-                        .selected_text(c.grouping_option.label())
-                        .show_ui(ui, |ui| {
-                            for g in GroupingOption::ALL {
-                                ui.selectable_value(&mut c.grouping_option, g, g.label());
-                            }
-                        });
-                    ui.end_row();
-                    ui.label("Compress Option");
-                    egui::ComboBox::from_id_salt("compress")
-                        .width(150.0)
-                        .selected_text(c.compress_option.label())
-                        .show_ui(ui, |ui| {
-                            for o in CompressOption::ALL {
-                                ui.selectable_value(&mut c.compress_option, o, o.label());
-                            }
-                        });
-                    ui.end_row();
-                    ui.label("Scrub Option");
-                    egui::ComboBox::from_id_salt("scrub").width(150.0).selected_text(c.scrub_option.label()).show_ui(
+            // Scroll sideways rather than cut off the folder fields in a narrow window.
+            egui::ScrollArea::horizontal().id_salt("config-scroll").auto_shrink([false, true]).show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    let c = &mut self.config;
+                    egui::Grid::new("options").num_columns(2).spacing([20.0, 8.0]).min_col_width(160.0).show(
                         ui,
                         |ui| {
-                            for o in ScrubOption::ALL {
-                                ui.selectable_value(&mut c.scrub_option, o, o.label());
+                            ui.label("Grouping Option");
+                            egui::ComboBox::from_id_salt("grouping")
+                                .width(150.0)
+                                .selected_text(c.grouping_option.label())
+                                .show_ui(ui, |ui| {
+                                    for g in GroupingOption::ALL {
+                                        ui.selectable_value(&mut c.grouping_option, g, g.label());
+                                    }
+                                });
+                            ui.end_row();
+                            ui.label("Compress Option");
+                            egui::ComboBox::from_id_salt("compress")
+                                .width(150.0)
+                                .selected_text(c.compress_option.label())
+                                .show_ui(ui, |ui| {
+                                    for o in CompressOption::ALL {
+                                        ui.selectable_value(&mut c.compress_option, o, o.label());
+                                    }
+                                });
+                            ui.end_row();
+                            ui.label("Scrub Option");
+                            egui::ComboBox::from_id_salt("scrub")
+                                .width(150.0)
+                                .selected_text(c.scrub_option.label())
+                                .show_ui(ui, |ui| {
+                                    for o in ScrubOption::ALL {
+                                        ui.selectable_value(&mut c.scrub_option, o, o.label());
+                                    }
+                                });
+                            ui.end_row();
+                            ui.label("Use Uppercase");
+                            ui.checkbox(&mut c.uppercase, "");
+                            ui.end_row();
+                            ui.label("Traverse Input Subdirs");
+                            ui.checkbox(&mut c.recurse_input, "");
+                            ui.end_row();
+                            ui.label("Do Not Split ISO");
+                            ui.checkbox(&mut c.no_split, "");
+                            ui.end_row();
+                        },
+                    );
+                    ui.add_space(30.0);
+                    let folders = &mut self.folders;
+                    egui::Grid::new("folders").num_columns(2).spacing([20.0, 8.0]).min_col_width(160.0).show(
+                        ui,
+                        |ui| {
+                            for slot in Slot::ALL {
+                                folders.row(ui, slot, c, compact);
                             }
                         },
                     );
-                    ui.end_row();
-                    ui.label("Use Uppercase");
-                    ui.checkbox(&mut c.uppercase, "");
-                    ui.end_row();
-                    ui.label("Traverse Input Subdirs");
-                    ui.checkbox(&mut c.recurse_input, "");
-                    ui.end_row();
-                    ui.label("Do Not Split ISO");
-                    ui.checkbox(&mut c.no_split, "");
-                    ui.end_row();
-                });
-                ui.add_space(30.0);
-                let folders = &mut self.folders;
-                egui::Grid::new("folders").num_columns(2).spacing([20.0, 8.0]).min_col_width(160.0).show(ui, |ui| {
-                    for slot in Slot::ALL {
-                        folders.row(ui, slot, c);
-                    }
                 });
             });
         });
         ui.add_space(8.0);
+        let mut credits_below = false;
         ui.horizontal(|ui| {
             let save = if self.dirty {
                 egui::Button::new(RichText::new("💾 Save List").strong().color(Color32::BLACK)).fill(AMBER)
@@ -1299,7 +1314,8 @@ impl RustyApp {
                 self.save_list();
             }
             if self.dirty {
-                ui.label(RichText::new("⏺ Unsaved changes").color(AMBER));
+                let text = if compact { "⏺" } else { "⏺ Unsaved changes" };
+                ui.label(RichText::new(text).color(AMBER)).on_hover_text("The game list has unsaved changes");
             }
             if ui.button("Export Selected").clicked() {
                 self.export_selected();
@@ -1326,12 +1342,23 @@ impl RustyApp {
             {
                 self.start_process(None, &ctx);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // The credits sit at the right, or on their own line when the window is too narrow.
+            credits_below = ui.available_width() < 330.0;
+            if !credits_below {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(credits_text(ui))).clicked() {
+                        self.about = Some(Cracktro::new(ui.ctx()));
+                    }
+                });
+            }
+        });
+        if credits_below {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 if ui.add(egui::Button::new(credits_text(ui))).clicked() {
                     self.about = Some(Cracktro::new(ui.ctx()));
                 }
             });
-        });
+        }
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {

@@ -141,13 +141,14 @@ impl Folders {
     }
 
     /// One row of the folders grid: label, field, browse and recent buttons, and any note.
-    pub fn row(&mut self, ui: &mut egui::Ui, slot: Slot, config: &mut Config) {
+    /// `compact`: show notes as an icon with a tooltip, for narrow windows.
+    pub fn row(&mut self, ui: &mut egui::Ui, slot: Slot, config: &mut Config, compact: bool) {
         let note = self.note(slot, config);
         let recent = self.recent.get(slot.key()).cloned().unwrap_or_default();
         let value = slot.value(config);
         ui.label(slot.label());
         ui.horizontal(|ui| {
-            let mut edit = egui::TextEdit::singleline(value).desired_width(400.0);
+            let mut edit = egui::TextEdit::singleline(value).desired_width(if compact { 260.0 } else { 400.0 });
             if let Some(Note::Error(_)) = &note {
                 edit = edit.background_color(Color32::from_rgba_unmultiplied(255, 64, 64, 40));
             }
@@ -178,8 +179,14 @@ impl Folders {
                 .on_hover_text("Recent folders");
             });
             match note {
+                Some(Note::Error(text)) if compact => {
+                    ui.label(RichText::new("⚠").color(Color32::from_rgb(255, 80, 80))).on_hover_text(text);
+                }
                 Some(Note::Error(text)) => {
                     ui.label(RichText::new(format!("⚠ {text}")).color(Color32::from_rgb(255, 80, 80)));
+                }
+                Some(Note::Hint(text)) if compact => {
+                    ui.label(RichText::new("ℹ").weak()).on_hover_text(text);
                 }
                 Some(Note::Hint(text)) => {
                     ui.label(RichText::new(text).weak().italics());

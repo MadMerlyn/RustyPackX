@@ -469,7 +469,8 @@ impl Job {
         let rows: Vec<usize> = (0..self.log.len()).filter(|&i| self.log_visible(&self.log[i])).collect();
         let log_height = ui.available_height().max(60.0);
         egui::Frame::group(ui.style()).stroke(egui::Stroke::new(1.0, ACCENT)).show(ui, |ui| {
-            ui.set_height(log_height - 12.0);
+            // Leave room for the frame margins, so the log never pushes the panel taller.
+            ui.set_height(log_height - 18.0);
             TableBuilder::new(ui)
                 .id_salt("run-log")
                 .striped(true)
@@ -477,7 +478,7 @@ impl Job {
                 .column(Column::exact(70.0))
                 .column(Column::exact(80.0))
                 .column(Column::remainder().clip(true))
-                .max_scroll_height(log_height - 30.0)
+                .max_scroll_height(log_height - 36.0)
                 .header(18.0, |mut h| {
                     for title in ["Time", "Level", "Message"] {
                         h.col(|ui| {
